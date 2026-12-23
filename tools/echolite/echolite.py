@@ -795,6 +795,62 @@ constructor() {
 '''
 
 
+APP_ID = "com.broda.echo"
+
+
+def set_application_id(root):
+    """Install as com.broda.echo.
+
+    Only applicationId moves. The Kotlin namespace stays `echo.music.iad1tya`:
+    it is the package of the R class and of ~1000 source files, so renaming it
+    would be a tree-wide refactor with no build-time way to check it here.
+    AGP resolves relative manifest names (.MainActivity) against the namespace,
+    which is why upstream's own `-PvivoIslandPackage` override works the same way.
+    """
+    p = os.path.join(root, "app/build.gradle.kts")
+    s = read(p)
+    s2, n = re.subn(r'applicationId = vivoIslandPackage \?: "[^"]*"',
+                    f'applicationId = vivoIslandPackage ?: "{APP_ID}"', s)
+    if n != 1:
+        raise RuleError(f"applicationId anchor matched {n} times")
+    write(p, s2)
+    log("package", f"applicationId = {APP_ID}")
+
+    # Component names in IconUtils are built from a hardcoded string; with a new
+    # applicationId they would point at a component that no longer exists and the
+    # icon switcher would throw. Resolve them from the real package instead.
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/utils/IconUtils.kt")
+    if os.path.exists(p):
+        s = read(p)
+        s2, n = re.subn(r'"echo\.music\.iad1tya\.(MainActivity\w+)"',
+                        r'"${context.packageName}.\1"', s)
+        if n:
+            write(p, s2)
+            log("package", f"icon switcher resolves {n} component(s) from packageName")
+
+    # The icon test asserts the same hardcoded names; make it package-agnostic too.
+    p = os.path.join(root, "app/src/test/kotlin/echo/music/iad1tya/utils/IconUtilsTest.kt")
+    if os.path.exists(p):
+        s = read(p)
+        s2, n = re.subn(r'"echo\.music\.iad1tya\.(MainActivity\w+)"',
+                        r'"${context.packageName}.\1"', s)
+        if n:
+            write(p, s2)
+            log("package", f"icon test now expects {n} package-relative component(s)")
+
+    # App shortcuts carry the runtime component name, which follows applicationId.
+    p = os.path.join(root, "app/src/main/res/xml/shortcuts.xml")
+    if os.path.exists(p):
+        s = read(p)
+        s2 = s.replace('android:targetPackage="echo.music.iad1tya"',
+                       f'android:targetPackage="{APP_ID}"')
+        s2 = s2.replace('android:targetClass="echo.music.iad1tya.MainActivity"',
+                        f'android:targetClass="{APP_ID}.MainActivity"')
+        if s2 != s:
+            write(p, s2)
+            log("package", "app shortcuts point at the new component name")
+
+
 def strip_foreign_abis(root):
     """The committed .so files exist for four ABIs; keep only arm64-v8a."""
     removed = 0
@@ -1190,6 +1246,19 @@ def verify(root):
     check("no other abi filter", not re.search(r'abiFilters\.add\("(x86|armeabi|x86_64)', g))
     check("CAST_AVAILABLE constant kept", 'CAST_AVAILABLE' in g)
     check("png crunching on", "isCrunchPngs = true" in g)
+    check("applicationId is com.broda.echo", 'applicationId = vivoIslandPackage ?: "com.broda.echo"' in g)
+
+    stale = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if f.endswith((".kt", ".xml")):
+                t = read(os.path.join(base, f))
+                if '"echo.music.iad1tya.MainActivity' in t or \
+                        'android:targetPackage="echo.music.iad1tya"' in t:
+                    stale.append(f)
+    check("no stale component names", not stale, str(stale[:4]))
 
     # resources
     lang_left = []
@@ -1430,7 +1499,8 @@ def fetch(dest, ref):
 
 
 def strip(root):
-    for fn in (strip_gradle_app, promote_foss_sourceset, strip_foreign_abis, strip_resources,
+    for fn in (strip_gradle_app, set_application_id, promote_foss_sourceset,
+               strip_foreign_abis, strip_resources,
                strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
                strip_settings_rows, strip_listen_together, strip_onnx, strip_cjk_romanizer,
                prune_unreferenced_icons, install_workflow, write_readme, prune_dangling_imports,

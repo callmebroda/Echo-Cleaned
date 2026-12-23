@@ -1,104 +1,105 @@
 # Echo Cleaned
 
-A build recipe for [Echo Music](https://github.com/EchoMusicApp/Echo-Music), stripped down to
-music streaming and playback.
+A build recipe for [Echo Music](https://github.com/EchoMusicApp/Echo-Music) that produces a lean,
+arm64 APK focused on music streaming and playback.
 
-There's no copy of the app in this repo. Every build clones upstream fresh, takes out the parts I
-don't want, checks that nothing dangles, and then compiles. So there's nothing to sync: whenever
-upstream ships something new, the next build already has it.
+This repository holds no copy of the app. Every build clones upstream, applies a set of removal
+rules, verifies the result, and compiles. Upstream changes are picked up automatically — there is
+nothing to keep in sync by hand.
 
-I use this for one thing — playing music — so the target is a lean arm64 APK for one phone, and
-nothing else. It's a personal build. If it's useful to you, take it, but you're on your own with it.
+## How a build works
+
+```
+upstream clone  →  strip  →  verify  →  gradle assembleRelease  →  APK
+```
+
+1. `tools/echolite/echolite.py` clones `EchoMusicApp/Echo-Music` at the requested ref.
+2. Each rule edits the tree. Every rule asserts its anchor first, so a moved function aborts the
+   run with the file and pattern instead of producing a half-stripped tree.
+3. `verify` runs 40 checks over the result.
+4. Gradle builds the APK.
+
+## What it changes
+
+**Package.** Installs as `com.broda.echo`. The Kotlin namespace stays `echo.music.iad1tya`; the
+icon switcher and app shortcuts resolve component names from the real package at runtime.
+
+**AI.** The AI hub button, the AI settings screen and its route, the search index entries, the
+quick-settings entry, the playlist generators, the weather artwork, and the Flow Neuroengine
+endpoints.
+
+**Neural audio models.** `onnxruntime-android`, the beat tracker, the voice activity detector, the
+stem separator, and the `.onnx` model files. Auto-mix keeps working through its existing
+onset-statistics path. "Best part" is off by default and its backend is gone.
+
+**Listen Together.** The socket client, server list, chat protocol, message codec, broadcast
+receiver and room state machine are deleted. `ListenTogetherManager` is a no-op stub that keeps the
+API the rest of the app compiles against: no connection, no polling, no coroutines, no state.
+Screens, routes, menu entries, the room dialog, the top-bar button, the deep link and the settings
+rows are removed.
+
+**Analytics and Google.** Firebase, Crashlytics, Google Play Services and Cast. `google-services.json`
+is deleted, and the Cast stubs that upstream keeps in a separate flavour source set are promoted
+into `main`.
+
+**Build dimensions.** `arm64-v8a` only. The abi and variant product flavours are removed and
+`CAST_AVAILABLE` is pinned to `false`.
+
+**Resources.** English only — 58 non-English `values-*` directories removed. Densities kept from
+`hdpi` to `xxxhdpi`; `ldpi`, `mdpi` and `tvdpi` removed, with orphaned files relocated into `-hdpi`.
+
+**Dead weight.** Non-arm64 `jniLibs` (7.4 MB of prebuilt `.so`), unreferenced icon files (1.5 MB),
+the `kuromoji-ipadic` Japanese dictionary and `tinypinyin`. `romanizeJapanese` and `romanizeChinese`
+become passthrough.
+
+**CI.** One workflow, `workflow_dispatch` only. Upstream's push, issue, label and release automation
+is removed, so a commit never starts a build.
+
+## What it keeps
+
+The content-module engine and its QuickJS runtime, hi-res and FLAC playback, audio export, the
+Audio Lab and signal path view, the equalizer, USB audio, and the DSP chain. `ffmpeg-kit-audio`
+stays because audio export depends on it.
 
 ## Running a build
 
 **Actions → Build APK → Run workflow.**
 
-Two inputs, both optional:
+| Input | Meaning |
+|---|---|
+| `upstream_ref` | Tag, branch or commit. Blank builds the latest `main`. |
+| `build_type` | `assembleRelease` or `assembleDebug`. |
 
-- `upstream_ref` — a tag, branch or commit. Leave it blank for the latest `main`. Pin it if you
-  want a reproducible build, or if upstream broke something and you'd rather wait.
-- `build_type` — `assembleRelease` or `assembleDebug`.
+Artifacts: `echo-cleaned-arm64` (the APK) and `strip-report` (what that run removed).
 
-You get two artifacts: the APK, and a report listing exactly what that run removed.
+## Building locally
 
-Pushing a commit never starts a build. That's deliberate — this repo changes rarely, upstream
-changes constantly, and runner minutes aren't free.
-
-## Building on your own machine
-
-You need JDK 21 and Android SDK 37. Python 3 for the pipeline, no extra packages.
+JDK 21, Android SDK 37, Python 3 with no extra packages.
 
 ```bash
 git clone https://github.com/callmebroda/Echo-Cleaned.git
 cd Echo-Cleaned
 
-# clone upstream, strip it, verify it — all in one go
 python3 tools/echolite/echolite.py all --dest ../echo-work
-
 cd ../echo-work
 ./gradlew :app:assembleRelease
 ```
 
-The APK lands in `app/build/outputs/apk/release/`. With no `keystore.jks` present the release build
-signs itself with the debug key, which is fine for sideloading and not fine for a store.
+The APK lands in `app/build/outputs/apk/release/`. With no `keystore.jks` present, the release build
+signs with the debug key.
 
-## What the pipeline takes out
+## Changing a rule
 
-**The AI corner.** The AI hub button, the settings page behind it, the search entries, the playlist
-generators, the weather artwork, the Flow Neuroengine endpoints.
+Rules live in `tools/echolite/echolite.py` and are ordered. When upstream moves something, the run
+stops at the first rule whose anchor no longer matches:
 
-**The neural models.** `onnxruntime` was there for a beat tracker, a voice activity detector and a
-stem separator — the biggest chunk of native code in the app, feeding only "best part" and the
-auto-mix. Gone, along with the `.onnx` files. Auto-mix still works: upstream already had a
-documented fallback to plain onset statistics, and that's the path it takes now.
+```
+RuleError: anchor not found (AI hub): onAiHubClick = {
+```
 
-**Listen Together.** The socket client, server list, chat protocol, room state machine, screen,
-dialog, menu entries, top-bar button and `listen://` handler are all deleted. What's left is a stub
-that keeps the shape the rest of the app compiles against and does nothing — no connection, no
-polling, no coroutines, nothing in memory.
-
-The type itself survives because about twenty-five files read it: every song, album and artist
-menu, the lyrics view, the mix controls, the playback service. Deleting it drags the player and the
-main activity down with it. The stub gets the same result without the rubble.
-
-**Analytics and Google.** No Firebase, no Crashlytics, no Play Services, no Cast. The Cast stubs
-upstream keeps in a separate flavour source set get folded into `main` so it still compiles.
-
-**Translations and densities.** English only — fifty-eight `values-*` folders gone. Densities kept
-from `hdpi` to `xxxhdpi`; `ldpi`, `mdpi` and `tvdpi` removed, with any file that existed only in a
-removed bucket moved into `-hdpi` first. `hdpi` stays on purpose: 240 dpi is that bucket, and my
-screen sits at the bottom of the range.
-
-**Everything else that was dead.** Three of four CPU architectures (7.4 MB of prebuilt `.so`), a
-hundred and one unreferenced icon files (1.5 MB), the Japanese dictionary used for lyric
-romanisation (~15 MB), and the pinyin library.
-
-## What it leaves alone
-
-The content-module engine and its QuickJS runtime, hi-res and FLAC playback, audio export, the
-Audio Lab and signal path view, the equalizer, USB audio, and the DSP chain. Those are what make it
-a player rather than a browser for a playlist. ffmpeg stays because audio export needs it.
-
-## About Dolby and Dirac
-
-There is no Dolby or Dirac engine in this codebase and there never was. The only places those words
-appear are two headings in the Axion equalizer — "Dolby Atmos" and "Dirac Audio" — with three
-presets under each. They're plain parametric EQ curves, ten gain values apiece, and they already
-work on every device because there's no capability check to pass. Nothing to unlock; they're in
-there and they behave.
-
-## When upstream moves something
-
-Every rule asserts its anchor before touching anything. When upstream renames a function or moves a
-block, the run stops and names the file and the pattern it couldn't find, instead of quietly
-producing a half-stripped tree. You fix that one pattern in
-[`tools/echolite/echolite.py`](tools/echolite/echolite.py) and run it again.
-
-After stripping, `verify` runs thirty-six checks. The one that earns its keep confirms every
-`R.drawable` reference still resolves to a real resource — that's what catches an over-eager icon
-prune before it becomes a build failure.
+Update that pattern and run again. `python3 tools/echolite/echolite.py verify --dest <tree>` checks
+an existing tree without rebuilding it.
 
 ## Licence
 
-Upstream is GPL-3.0, so anything this produces is too. See [LICENSE](LICENSE).
+Upstream is GPL-3.0. Anything this produces is too. See [LICENSE](LICENSE).
