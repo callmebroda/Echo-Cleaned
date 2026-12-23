@@ -649,6 +649,48 @@ def strip_onnx(root):
                 log("onnx", f"deleted model asset {f}")
 
 
+def strip_update_check(root):
+    """Stop the in-app updater from calling GitHub.
+
+    It fetches releases/latest on start, offers the APK, downloads it and fires
+    an install intent. This build is installed by hand, so the check is only an
+    outbound request.
+    """
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/echomusic/updater/echomusicupdater.kt")
+    if not os.path.exists(p):
+        return
+    s = read(p)
+    needle = '"https://api.github.com/repos/EchoMusicApp/Echo-Music/releases/latest"'
+    head = "withContext(Dispatchers.IO) {"
+    n = 0
+    while needle in s:
+        i = s.find(needle)
+        start = s.rfind(head, 0, i)
+        if start < 0:
+            raise RuleError("update check: enclosing withContext not found")
+        end = match_brace(s, start + len(head) - 1) + 1
+        s = s[:start] + "withContext(Dispatchers.IO) { onError() }" + s[end:]
+        n += 1
+    if n == 0:
+        raise RuleError("update check: endpoint not found")
+    write(p, s)
+    log("updates", f"neutralised {n} release check(s) in the updater")
+
+    # the settings screen fetches the same endpoint to show release notes
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/settings/UpdateSettings.kt")
+    if os.path.exists(p):
+        s = read(p)
+        s, k = re.subn(
+            r"val url =\s*\n?\s*java\.net\.URL\(\"https://api\.github\.com[^\"]*\"\)\s*\n"
+            r"\s*val json = url\.openStream\(\)[^\n]*\n"
+            r"\s*val targetRelease = JSONObject\(json\)\n"
+            r"\s*releaseNotes = targetRelease\.getString\(\"body\"\)",
+            "releaseNotes = null", s)
+        if k:
+            write(p, s)
+            log("updates", "settings screen no longer fetches release notes")
+
+
 def strip_cjk_romanizer(root):
     """English-only build: no kuromoji / pinyin."""
     p = os.path.join(root, "lyrics/src/main/kotlin/echo/music/iad1tya/lyrics/LyricsUtils.kt")
@@ -1617,6 +1659,13 @@ def verify(root):
     else:
         check("build.yml present", False)
 
+    gh_calls = []
+    for rel in ("app/src/main/kotlin/com/music/echo/echomusic/updater/echomusicupdater.kt",
+                "app/src/main/kotlin/com/music/echo/ui/screens/settings/UpdateSettings.kt"):
+        pth = os.path.join(root, rel)
+        if os.path.exists(pth) and "releases/latest" in read(pth):
+            gh_calls.append(os.path.basename(rel))
+    check("no automatic GitHub release check", not gh_calls, str(gh_calls))
     check("no .onnx assets", not any(
         f.endswith(".onnx") for b, _, fs in os.walk(root) for f in fs))
     check("google-services.json gone",
@@ -1737,7 +1786,7 @@ def strip(root):
                promote_foss_sourceset,
                strip_foreign_abis, strip_resources,
                strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
-               strip_settings_rows, strip_listen_together, strip_onnx, strip_cjk_romanizer,
+               strip_settings_rows, strip_listen_together, strip_onnx, strip_update_check, strip_cjk_romanizer,
                strip_ai_artwork,
                prune_unreferenced_icons, optimise_images, subset_fonts, install_workflow, write_readme,
                prune_dangling_imports,

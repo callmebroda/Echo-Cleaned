@@ -211,6 +211,26 @@ def unlock_dolby(root):
     log("dolby", "Atmos off by default; the switch is the only thing that turns it on")
 
 
+def strip_update_check(root):
+    """Stop the in-app updater from calling GitHub releases."""
+    p = os.path.join(root, "app/src/main/java/com/music/laya/data/AppUpdateChecker.kt")
+    if not os.path.exists(p):
+        return
+    s = read(p)
+    head = "suspend fun check() = withContext(Dispatchers.IO) {"
+    start = s.find(head)
+    if start < 0:
+        raise RuleError("update check: check() not found")
+    brace = start + len(head) - 1
+    end = match_brace(s, brace) + 1
+    s = s[:start] + head + " runCatching { } }" + s[end:]
+    # the endpoint constant goes with it
+    s = re.sub(r"\n *private const val LATEST_RELEASE_URL =\s*\n?\s*"
+               r'"https://api\.github\.com[^"]*"\n', "\n", s)
+    write(p, s)
+    log("updates", "GitHub release check neutralised (no outbound request)")
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -528,6 +548,15 @@ def verify(root):
     wf = os.path.join(root, ".github/workflows")
     check("build-laya.yml present", os.path.exists(os.path.join(wf, "build-laya.yml")))
 
+    gh_calls = []
+    for sub in ("app/src", "shared/src", "sharedUi/src"):
+        base = os.path.join(root, sub)
+        for b, _, fs in os.walk(base):
+            for f in fs:
+                if f.endswith(".kt") and "api.github.com/repos/impin2rex" in read(os.path.join(b, f)):
+                    gh_calls.append(f)
+    check("no GitHub release check", not gh_calls, str(gh_calls[:4]))
+
     dc = os.path.join(root, "app/src/main/java/com/music/laya/data/sources/DeviceCodecs.kt")
     if os.path.exists(dc):
         t = read(dc)
@@ -561,7 +590,8 @@ def fetch(dest, ref):
 
 
 def strip(root):
-    for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_foreign_abis, strip_resources,
+    for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
+               strip_foreign_abis, strip_resources,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
