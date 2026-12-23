@@ -459,6 +459,10 @@ def strip_settings_rows(root):
             n += 1
         except RuleError:
             pass
+    # Removing every entry leaves `buildList { }`, whose type cannot be inferred.
+    s = re.sub(r"buildList\s*\{\s*\}",
+               "buildList<Material3SettingsItem> { }" if "Material3SettingsItem" in s
+               else "buildList { }", s)
     if n:
         write(p, s)
         log("settings", f"removed {n} feature rows (listen together, wrapped)")
@@ -915,6 +919,14 @@ def _drop_fun(s, signature, what):
     brace = s.index("{", i)
     end = match_brace(s, brace) + 1
     start = s.rfind("\n", 0, i) + 1
+    # take any annotations stacked above the declaration, or they end up
+    # attached to whatever follows
+    while start > 0:
+        prev = s.rfind("\n", 0, start - 1) + 1
+        if s[prev:start].strip().startswith("@"):
+            start = prev
+        else:
+            break
     return s[:start] + s[_swallow(s, end):]
 
 
@@ -947,7 +959,8 @@ def strip_listen_together(root):
     write(p, s2)
 
     # screens and their routes
-    for rel in ("app/src/main/kotlin/com/music/echo/ui/screens/ListenTogetherScreen.kt",
+    for rel in ("app/src/main/kotlin/com/music/echo/viewmodels/ListenTogetherViewModel.kt",
+                "app/src/main/kotlin/com/music/echo/ui/screens/ListenTogetherScreen.kt",
                 "app/src/main/kotlin/com/music/echo/ui/screens/CommentTogether.kt",
                 "app/src/main/kotlin/com/music/echo/ui/screens/settings/integrations/ListenTogetherSettings.kt"):
         if delete_path(root, rel):
@@ -1425,6 +1438,22 @@ def verify(root):
             if "navigate(Screens.ListenTogether" in t:
                 dead.append(f)
     check("no navigation to the removed route", not dead, str(dead[:4]))
+
+    leftovers = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith(".kt"):
+                continue
+            t = read(os.path.join(base, f))
+            if "ListenTogetherViewModel" in t:
+                leftovers.append(f"{f}:ViewModel")
+            if re.search(r"buildList\s*\{\s*\}", t):
+                leftovers.append(f"{f}:empty buildList")
+            if re.search(r"@Composable\s*\n\s*@Composable", t):
+                leftovers.append(f"{f}:doubled annotation")
+    check("no dangling annotations or empty buildList", not leftovers, str(leftovers[:4]))
 
     wf = os.path.join(root, ".github/workflows")
     wf_files = sorted(os.listdir(wf)) if os.path.isdir(wf) else []
