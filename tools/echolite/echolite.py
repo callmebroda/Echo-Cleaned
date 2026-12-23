@@ -620,7 +620,20 @@ def strip_onnx(root):
     write(p, s)
     log("onnx", "MusicService model loader stubbed (automix falls back to onset stats)")
 
-    # 4. model assets (dirs and loose .onnx files)
+    # 4. the dependency itself, in every module that declares it. :playback
+    #    carried its own copy, which is most of the APK's native payload.
+    for mod in sorted(os.listdir(root)):
+        f = os.path.join(root, mod, "build.gradle.kts")
+        if not os.path.exists(f):
+            continue
+        t = read(f)
+        t2 = re.sub(r'\n *\w*[Ii]mplementation\("com\.microsoft\.onnxruntime[^\n]*', "", t)
+        t2 = re.sub(r'\n *exclude\(group = "com\.microsoft\.onnxruntime"[^\n]*', "", t2)
+        if t2 != t:
+            write(f, t2)
+            log("onnx", f"dropped onnxruntime from :{mod}")
+
+    # 5. model assets (dirs and loose .onnx files)
     for d in ("app/src/main/assets/beatthis", "playback/src/main/assets/beatthis",
               "app/src/main/assets/silero", "playback/src/main/assets/silero"):
         full = os.path.join(root, d)
@@ -1348,6 +1361,11 @@ def verify(root):
                 if sym in t:
                     leftover.append(f"{os.path.relpath(p, root)}:{sym}")
     check("no onnxruntime imports", not onnx_imports, str(onnx_imports[:5]))
+    onnx_gradle = [m for m in os.listdir(root)
+                   if os.path.exists(os.path.join(root, m, "build.gradle.kts"))
+                   and re.search(r'[Ii]mplementation\("com\.microsoft\.onnxruntime',
+                                 read(os.path.join(root, m, "build.gradle.kts")))]
+    check("no module depends on onnxruntime", not onnx_gradle, str(onnx_gradle))
     check("no removed onnx symbols left", not leftover, str(leftover[:5]))
 
     scr = read(os.path.join(src, "com/music/echo/ui/screens/Screens.kt"))
