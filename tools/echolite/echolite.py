@@ -1142,6 +1142,10 @@ jobs:
           restore-keys: |
             gradle-linux-
 
+      - name: Python deps for the strip rules
+        # fontTools subsets the bundled fonts, Pillow re-encodes heavy PNGs.
+        run: pip install --quiet fonttools pillow
+
       - name: Fetch upstream, strip it, check it
         # The whole pipeline: clone, apply every rule, verify. If upstream moved
         # an anchor this fails here with the file and the pattern, before Gradle
@@ -1211,6 +1215,148 @@ def tidy_whitespace(root):
                 touched += 1
     if touched:
         log("tidy", f"normalised whitespace in {touched} file(s)")
+
+
+FONT_UNICODES = ("U+0000-024F,U+02B0-02FF,U+0300-036F,U+1E00-1EFF,U+2000-206F,"
+                 "U+20A0-20BF,U+2100-214F,U+2190-21FF,U+25A0-25FF")
+FONT_FEATURES = "kern,liga,clig,calt"
+
+
+def strip_ai_artwork(root):
+    """Drop the last two AI entry points, which carry the biggest images."""
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/library/LibraryScreen.kt")
+    if os.path.exists(p):
+        s = read(p)
+        n = 0
+        for needle, call in (('"Create from Taste"', "Material3SettingsItem("),
+                             ("R.drawable.ai_pfp", "androidx.compose.material3.Surface(")):
+            s2, k = _drop_call(s, needle, call)
+            if k:
+                s = s2
+                n += 1
+        if n:
+            write(p, s)
+            log("ai", f"removed {n} AI card(s) from the library screen")
+
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/MainActivity.kt")
+    if os.path.exists(p):
+        s = read(p)
+        s2, n = re.subn(r"\n *aiHubIconRes = R\.drawable\.ai_pfp,", "", s)
+        if n:
+            write(p, s2)
+            log("ai", f"dropped the AI hub icon from {n} nav bar(s)")
+
+
+def optimise_images(root):
+    """Re-encode heavy PNGs as WebP. Resource names do not change."""
+    try:
+        from PIL import Image
+    except ImportError:
+        log("images", "Pillow missing - images left as they are")
+        return
+    before = after = 0
+    for mod in sorted(os.listdir(root)):
+        base = os.path.join(root, mod, "src", "main", "res")
+        if not os.path.isdir(base):
+            continue
+        for name in os.listdir(base):
+            # loose files at the res root are store-listing art, not resources
+            if name.endswith("-web.png") and os.path.isfile(os.path.join(base, name)):
+                os.remove(os.path.join(base, name))
+        for d in os.listdir(base):
+            if not re.match(r"^(drawable|mipmap)", d):
+                continue
+            folder = os.path.join(base, d)
+            if not os.path.isdir(folder):
+                continue
+            for name in sorted(os.listdir(folder)):
+                if not name.lower().endswith(".png"):
+                    continue
+                src = os.path.join(folder, name)
+                size = os.path.getsize(src)
+                if size < 100_000:
+                    continue
+                dst = os.path.splitext(src)[0] + ".webp"
+                try:
+                    im = Image.open(src)
+                    has_alpha = im.mode in ("RGBA", "LA") or \
+                        (im.mode == "P" and "transparency" in im.info)
+                    im = im.convert("RGBA" if has_alpha else "RGB")
+                    if has_alpha and size > 300_000:
+                        # big artwork with an alpha channel: lossy keeps the
+                        # transparency and cuts far more than lossless does
+                        im.save(dst, "WEBP", quality=90, method=6)
+                    elif has_alpha:
+                        im.save(dst, "WEBP", lossless=True, method=6)
+                    else:
+                        im.save(dst, "WEBP", quality=92, method=6)
+                    if os.path.getsize(dst) < size * 0.9:
+                        os.remove(src)
+                        before += size
+                        after += os.path.getsize(dst)
+                    else:
+                        os.remove(dst)
+                except Exception as e:
+                    if os.path.exists(dst):
+                        os.remove(dst)
+                    log("images", f"left {name} alone ({e.__class__.__name__})")
+    if before:
+        log("images", f"re-encoded {before/1048576:.1f} MB of PNG as WebP "
+                      f"({after/1048576:.1f} MB)")
+
+
+def subset_fonts(root):
+    """Shrink the bundled fonts.
+
+    Two things make them large: thousands of glyphs for scripts this build does
+    not ship, and variable-font axes nothing here drives. Pin every axis except
+    weight to its own default, then keep the Latin set. Missing glyphs fall back
+    to the system font per glyph, so other scripts still render.
+    """
+    try:
+        from fontTools.ttLib import TTFont
+        from fontTools.varLib import instancer
+        from fontTools import subset as ftsubset
+    except ImportError:
+        log("fonts", "fontTools missing - fonts left at full size")
+        return
+
+    before = after = 0
+    for mod in sorted(os.listdir(root)):
+        d = os.path.join(root, mod, "src", "main", "res", "font")
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            if not name.lower().endswith((".ttf", ".otf")):
+                continue
+            src = os.path.join(d, name)
+            size = os.path.getsize(src)
+            tmp = src + ".tmp"
+            try:
+                f = TTFont(src)
+                if "fvar" in f:
+                    pins = {a.axisTag: a.defaultValue
+                            for a in f["fvar"].axes if a.axisTag != "wght"}
+                    if pins:
+                        instancer.instantiateVariableFont(f, pins, inplace=True)
+                f.save(tmp)
+                ftsubset.main([tmp, "--unicodes=" + FONT_UNICODES,
+                               "--layout-features=" + FONT_FEATURES,
+                               "--glyph-names", "--output-file=" + tmp + ".sub"])
+                os.replace(tmp + ".sub", tmp)
+                if os.path.getsize(tmp) < size:
+                    os.replace(tmp, src)
+                    before += size
+                    after += os.path.getsize(src)
+                else:
+                    os.remove(tmp)
+            except Exception as e:  # a font we cannot read stays as it is
+                for leftover in (tmp, tmp + ".sub"):
+                    if os.path.exists(leftover):
+                        os.remove(leftover)
+                log("fonts", f"left {name} alone ({e.__class__.__name__})")
+    if before:
+        log("fonts", f"subset {before/1048576:.1f} MB of fonts down to {after/1024:.0f} KB")
 
 
 def install_workflow(root):
@@ -1530,6 +1676,20 @@ def verify(root):
                     missing.append(f"{f}:@{m.group(1)}/{m.group(2)}")
     check("every resource reference resolves", not missing, str(missing[:5]))
 
+    font_bytes = 0
+    fat_images = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            pth = os.path.join(base, f)
+            if "/res/font/" in pth and f.endswith((".ttf", ".otf")):
+                font_bytes += os.path.getsize(pth)
+            if "/res/" in pth and f.endswith(".png") and os.path.getsize(pth) > 300_000:
+                fat_images.append(f"{f}:{os.path.getsize(pth)//1024}K")
+    check("fonts subset", font_bytes < 2 * 1024 * 1024, f"{font_bytes//1024}K")
+    check("no oversized PNG left", not fat_images, str(fat_images[:4]))
+
     dangling = []
     all_bodies = []
     for base, _, fs in os.walk(root):
@@ -1594,7 +1754,9 @@ def strip(root):
                strip_foreign_abis, strip_resources,
                strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
                strip_settings_rows, strip_listen_together, strip_onnx, strip_cjk_romanizer,
-               prune_unreferenced_icons, install_workflow, write_readme, prune_dangling_imports,
+               strip_ai_artwork,
+               prune_unreferenced_icons, optimise_images, subset_fonts, install_workflow, write_readme,
+               prune_dangling_imports,
                tidy_whitespace):
         fn(root)
 

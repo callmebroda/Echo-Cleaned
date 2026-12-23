@@ -69,6 +69,10 @@ jobs:
           restore-keys: |
             gradle-linux-
 
+      - name: Python deps for the strip rules
+        # fontTools subsets the bundled fonts, Pillow re-encodes heavy PNGs.
+        run: pip install --quiet fonttools pillow
+
       - name: Fetch upstream, strip it, check it
         # The whole pipeline: clone, apply every rule, verify. If upstream moved
         # an anchor this fails here with the file and the pattern, before Gradle
