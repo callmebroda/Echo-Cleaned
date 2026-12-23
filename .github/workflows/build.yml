@@ -6,6 +6,10 @@ name: Build APK
 # strips it, checks the result, then builds. There is nothing to sync by hand:
 # whatever upstream has that day is what gets built.
 on:
+  # A tag starts a build. Ordinary commits never do.
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -87,7 +91,8 @@ jobs:
         run: |
           cd "$UPSTREAM_DIR"
           chmod +x gradlew
-          ./gradlew :app:${{ inputs.build_type }} --no-daemon --stacktrace
+          # A tag-triggered run has no inputs, so default to release.
+          ./gradlew :app:${{ inputs.build_type || 'assembleRelease' }} --no-daemon --stacktrace
 
       - name: Show what came out
         if: always()
