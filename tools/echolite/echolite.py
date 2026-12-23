@@ -861,36 +861,19 @@ def set_application_id(root):
     write(p, s2)
     log("package", f"applicationId = {APP_ID}")
 
-    # Component names in IconUtils are built from a hardcoded string; with a new
-    # applicationId they would point at a component that no longer exists and the
-    # icon switcher would throw. Resolve them from the real package instead.
-    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/utils/IconUtils.kt")
-    if os.path.exists(p):
-        s = read(p)
-        s2, n = re.subn(r'"echo\.music\.iad1tya\.(MainActivity\w+)"',
-                        r'"${context.packageName}.\1"', s)
-        if n:
-            write(p, s2)
-            log("package", f"icon switcher resolves {n} component(s) from packageName")
-
-    # The icon test asserts the same hardcoded names; make it package-agnostic too.
-    p = os.path.join(root, "app/src/test/kotlin/echo/music/iad1tya/utils/IconUtilsTest.kt")
-    if os.path.exists(p):
-        s = read(p)
-        s2, n = re.subn(r'"echo\.music\.iad1tya\.(MainActivity\w+)"',
-                        r'"${context.packageName}.\1"', s)
-        if n:
-            write(p, s2)
-            log("package", f"icon test now expects {n} package-relative component(s)")
-
+    # The icon switcher names components as <namespace>.MainActivityX. That is not
+    # a guess: AGP expands the manifest's relative ".MainActivityAlias" against the
+    # namespace, so those are the names the system actually knows. Building them
+    # from packageName would point at a component that does not exist.
     # App shortcuts carry the runtime component name, which follows applicationId.
     p = os.path.join(root, "app/src/main/res/xml/shortcuts.xml")
     if os.path.exists(p):
         s = read(p)
         s2 = s.replace('android:targetPackage="echo.music.iad1tya"',
                        f'android:targetPackage="{APP_ID}"')
-        s2 = s2.replace('android:targetClass="echo.music.iad1tya.MainActivity"',
-                        f'android:targetClass="{APP_ID}.MainActivity"')
+        # targetPackage is the installed package, targetClass the class itself
+        s2 = re.sub(r'android:targetClass="[^"]*MainActivity"',
+                    'android:targetClass="echo.music.iad1tya.MainActivity"', s2)
         if s2 != s:
             write(p, s2)
             log("package", "app shortcuts point at the new component name")
@@ -1462,17 +1445,18 @@ def verify(root):
     check("png crunching on", "isCrunchPngs = true" in g)
     check("applicationId is com.broda.echo", 'applicationId = vivoIslandPackage ?: "com.broda.echo"' in g)
 
-    stale = []
-    for base, _, fs in os.walk(root):
-        if "/.git" in base:
-            continue
-        for f in fs:
-            if f.endswith((".kt", ".xml")):
-                t = read(os.path.join(base, f))
-                if '"echo.music.iad1tya.MainActivity' in t or \
-                        'android:targetPackage="echo.music.iad1tya"' in t:
-                    stale.append(f)
-    check("no stale component names", not stale, str(stale[:4]))
+    sc = os.path.join(root, "app/src/main/res/xml/shortcuts.xml")
+    if os.path.exists(sc):
+        t = read(sc)
+        check("shortcuts target the installed package",
+              'android:targetPackage="com.broda.echo"' in t)
+        check("shortcuts target the real activity class",
+              'android:targetClass="echo.music.iad1tya.MainActivity"' in t)
+    icon_utils = os.path.join(root, "app/src/main/kotlin/com/music/echo/utils/IconUtils.kt")
+    if os.path.exists(icon_utils):
+        t = read(icon_utils)
+        check("icon switcher uses namespace component names",
+              '"echo.music.iad1tya.MainActivityAlias"' in t)
 
     # resources
     lang_left = []
