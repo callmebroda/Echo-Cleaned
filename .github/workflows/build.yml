@@ -1,0 +1,74 @@
+name: Build APK
+
+# Manual only, on purpose. Nothing here fires on a push, so ordinary commits cost
+# nothing and runner minutes are only spent when I actually want an APK.
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "What to build"
+        required: true
+        default: assembleRelease
+        type: choice
+        options:
+          - assembleRelease
+          - assembleDebug
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: arm64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: gradle
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        # The `|| true` is deliberate: if a package name changes upstream in the
+        # SDK, the build step below is what should fail, not this one.
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
+
+      - name: Make a debug keystore
+        # With no keystore.jks in the repo, the release build signs with the debug
+        # key, and that config points at ~/.android/debug.keystore. A fresh runner
+        # has no such file, so we make one.
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -validity 10000
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:${{ inputs.build_type }} --no-daemon --stacktrace
+
+      - name: Show what came out
+        if: always()
+        run: find app/build/outputs -name "*.apk" -exec ls -lh {} \; || true
+
+      - name: Upload the APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: echo-cleaned-arm64
+          path: app/build/outputs/apk/**/*.apk
+          retention-days: 14

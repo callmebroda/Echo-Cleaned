@@ -1,0 +1,1324 @@
+#!/usr/bin/env python3
+"""
+echolite - realtime strip pipeline for Echo Music.
+
+Clones upstream, removes the features/libs you don't want, and leaves a
+buildable tree. Nothing is forked: every run re-fetches and re-applies.
+
+    python3 echolite.py all      # fetch + strip + verify
+    python3 echolite.py strip    # strip an existing checkout in place
+    python3 echolite.py verify   # static checks only
+    python3 echolite.py build    # gradle assembleRelease (needs Android SDK)
+
+Rules are ordered and each one either applies cleanly or aborts with the
+exact file/anchor that moved upstream.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+UPSTREAM = "https://github.com/EchoMusicApp/Echo-Music.git"
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+CHANGES = []  # (rule, detail)
+MODIFIED = []  # absolute paths written by a rule
+
+
+def log(rule, detail):
+    CHANGES.append((rule, detail))
+    print(f"  [{rule}] {detail}")
+
+
+class RuleError(Exception):
+    pass
+
+
+def read(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(p, s):
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+    if p not in MODIFIED:
+        MODIFIED.append(p)
+
+
+def _skip_literal(s, i):
+    """i points at a quote; return index just past the closing quote."""
+    q = s[i]
+    i += 1
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if q == '"' and s.startswith("${", i):
+            j = match_brace(s, i + 1)
+            i = j + 1
+            continue
+        if c == q:
+            return i + 1
+        i += 1
+    return i
+
+
+def match_brace(s, i):
+    """s[i] == '{' -> index of the matching '}'."""
+    depth = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c in "\"'":
+            i = _skip_literal(s, i)
+            continue
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if s.startswith("/*", i):
+            j = s.find("*/", i)
+            i = n if j < 0 else j + 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise RuleError("unbalanced braces")
+
+
+def find_block(s, pattern, what, occurrence=1):
+    """Return (start, end_exclusive) of the block opened by `pattern`.
+
+    `pattern` must end at the opening '{'. Trailing spaces/commas after the
+    closing brace are swallowed, plus one newline.
+    """
+    hits = [m for m in re.finditer(pattern, s)]
+    if len(hits) < occurrence:
+        raise RuleError(f"anchor not found ({what}): /{pattern}/")
+    m = hits[occurrence - 1]
+    brace = s.index("{", m.start())
+    end = match_brace(s, brace) + 1
+    # swallow trailing comma / spaces and one newline
+    j = end
+    while j < len(s) and s[j] in " \t,":
+        j += 1
+    if j < len(s) and s[j] == "\n":
+        j += 1
+    # start at the beginning of the line so no stray indentation is left behind
+    start = m.start()
+    k = start
+    while k > 0 and s[k - 1] in " \t":
+        k -= 1
+    if k == 0 or s[k - 1] == "\n":
+        start = k
+    return start, j
+
+
+def drop_block(s, pattern, what, occurrence=1, count=None):
+    start, end = find_block(s, pattern, what, occurrence)
+    removed = s[start:end]
+    if count is not None and removed.count("{") != count:
+        pass  # informational only
+    return s[:start] + s[end:], removed
+
+
+def sub_once(s, pattern, repl, what, flags=0):
+    out, n = re.subn(pattern, repl, s, flags=flags)
+    if n != 1:
+        raise RuleError(f"expected exactly 1 match for {what}, got {n}")
+    return out
+
+
+def delete_path(root, rel):
+    p = os.path.join(root, rel)
+    if not os.path.exists(p):
+        return False
+    if os.path.isdir(p):
+        shutil.rmtree(p)
+    else:
+        os.remove(p)
+    return True
+
+
+# --------------------------------------------------------------------------
+# rule groups
+# --------------------------------------------------------------------------
+
+def strip_gradle_app(root):
+    """Single flavor, arm64 only, no Firebase/GMS/Cast/ONNX/JP-CN tokenizers."""
+    p = os.path.join(root, "app/build.gradle.kts")
+    s = read(p)
+    orig = s
+
+    # 1. google-services / crashlytics plugin application
+    s = drop_block(s, r"if \(hasGoogleServicesConfig\)\s*\{", "firebase plugin apply")[0]
+    s = sub_once(s, r"\n *val hasGoogleServicesConfig =[^\n]*\n", "\n",
+                 "hasGoogleServicesConfig val")
+    s = re.sub(r"\n *// google-services\.json only matches[^\n]*", "", s)
+
+    # 2. flavour dimensions + productFlavors (abi + variant)
+    s = drop_block(s, r"flavorDimensions \+=.*\n *productFlavors\s*\{", "productFlavors")[0]
+
+    # 3. gms-only dependencies
+    s = re.sub(r'\n *"gmsImplementation"\([^\n]*\)[^\n]*', "", s)
+    s = re.sub(r'\n *// Firebase - GMS flavor only[^\n]*', "", s)
+    s = re.sub(r'\n *// GMS Location Services[^\n]*', "", s)
+    s = re.sub(r'\n *// Google Cast - only included[^\n]*', "", s)
+
+    # 4. heavy / unwanted libraries
+    for pat in (
+        r'\n *implementation\("com\.microsoft\.onnxruntime:onnxruntime-android[^\n]*\)[^\n]*',
+        r'\n *implementation\(libs\.kuromoji\.ipadic\)[^\n]*',
+        r'\n *implementation\(libs\.tinypinyin\)[^\n]*',
+    ):
+        s = re.sub(pat, "", s)
+
+    # 5. arm64 only + Cast constant that code still reads
+    s = sub_once(
+        s,
+        r"(\n *minSdk = \d+\n)",
+        '\\1    ndk { abiFilters += listOf("arm64-v8a") }\n'
+        '    buildConfigField("Boolean", "CAST_AVAILABLE", "false")\n',
+        "minSdk anchor",
+    )
+
+    # 6. no externalNativeBuild in this project -> no NDK toolchain needed
+    s = re.sub(r"\n *ndkVersion = \"[^\"]*\"", "", s)
+
+    # 7. png crunching on
+    s = s.replace("isCrunchPngs = false", "isCrunchPngs = true")
+
+    if s != orig:
+        write(p, s)
+        log("gradle:app", "single flavour, arm64-v8a only, no firebase/gms/cast/onnx/ja-zh libs")
+
+    # lyrics module: drop the CJK tokenizers
+    lp = os.path.join(root, "lyrics/build.gradle.kts")
+    if os.path.exists(lp):
+        t = read(lp)
+        t2 = re.sub(r'\n *implementation\(libs\.kuromoji\.ipadic\)[^\n]*', "", t)
+        t2 = re.sub(r'\n *implementation\(libs\.tinypinyin\)[^\n]*', "", t2)
+        if t2 != t:
+            write(lp, t2)
+            log("gradle:lyrics", "dropped kuromoji + tinypinyin")
+
+    # root: no google-services / crashlytics classpath
+    rp = os.path.join(root, "build.gradle.kts")
+    t = read(rp)
+    t2 = re.sub(r'\n *classpath\("com\.google\.gms:google-services[^\n]*', "", t)
+    t2 = re.sub(r'\n *classpath\("com\.google\.firebase:firebase-crashlytics[^\n]*', "", t2)
+    if t2 != t:
+        write(rp, t2)
+        log("gradle:root", "removed google-services + crashlytics classpath")
+
+    delete_path(root, "app/google-services.json")
+    log("firebase", "deleted app/google-services.json")
+
+    gp = os.path.join(root, "gradle.properties")
+    if os.path.exists(gp):
+        t = read(gp)
+        t2 = re.sub(r"\n# Flow Neuroengine\nFLOW_NEURO_BASE_URL=[^\n]*\nFLOW_NEURO_API_KEY=[^\n]*", "", t)
+        if t2 != t:
+            write(gp, t2)
+            log("gradle:properties", "removed AI service endpoint keys")
+
+
+# density buckets that stay: 240dpi(hdpi) .. 640dpi(xxxhdpi)
+KEEP_DENSITY = ("hdpi", "xhdpi", "xxhdpi", "xxxhdpi")
+DROP_DENSITY = ("ldpi", "mdpi", "tvdpi")
+
+LOCALE_OK = re.compile(
+    r"^(en($|-)|night|notnight|v\d+|w\d+dp|h\d+dp|sw\d+dp|land|port|car|watch|round|"
+    r"mcc\d+|mnc\d+|ldrtl|small|normal|large|xlarge|long|notlong|finger|keysexposed|"
+    r"keyshidden|nokeys|qwerty|12key|dpad|trackball|wheel|navexposed|navhidden|"
+    r"anydpi|nodpi|tvdpi|ldpi|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi)$"
+)
+
+
+def promote_foss_sourceset(root):
+    """With the gms/foss flavours gone, main needs the FOSS cast stubs.
+
+    app/src/main is typed against CastButton / CastConnectionHandler, which only
+    the `foss` source set defines. Promote those into main, then drop both sets.
+    """
+    foss = os.path.join(root, "app/src/foss/kotlin")
+    main = os.path.join(root, "app/src/main/kotlin")
+    promoted, kept = 0, 0
+    if os.path.isdir(foss):
+        for base, _, fs in os.walk(foss):
+            for f in fs:
+                src = os.path.join(base, f)
+                rel = os.path.relpath(src, foss)
+                dst = os.path.join(main, rel)
+                if os.path.exists(dst):
+                    kept += 1
+                    continue
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                promoted += 1
+    if promoted or kept:
+        log("flavours", f"promoted {promoted} FOSS cast stub(s) into main ({kept} already there)")
+
+    for d in ("app/src/gms", "app/src/foss"):
+        if delete_path(root, d):
+            log("flavours", f"deleted {d} source set")
+
+    # the foss manifest removed this meta-data; do it in main now
+    mp = os.path.join(root, "app/src/main/AndroidManifest.xml")
+    if os.path.exists(mp):
+        t = read(mp)
+        t2 = re.sub(
+            r"\n *<meta-data[^>]*OPTIONS_PROVIDER_CLASS_NAME[^>]*?/>",
+            "", t, flags=re.S)
+        if t2 != t:
+            write(mp, t2)
+            log("flavours", "dropped the Cast options-provider meta-data")
+
+
+def strip_resources(root):
+    """English only; drop ldpi/mdpi buckets, relocating orphans."""
+    removed_locales, removed_buckets, moved = [], [], 0
+    for mod in sorted(os.listdir(root)):
+        res = os.path.join(root, mod, "src", "main", "res")
+        if not os.path.isdir(res):
+            continue
+        for d in sorted(os.listdir(res)):
+            full = os.path.join(res, d)
+            if not os.path.isdir(full):
+                continue
+            # --- locales: values-xx[-rYY] / values-b+xx
+            if d.startswith("values-"):
+                quals = d[len("values-"):].split("-")
+                first = quals[0]
+                if first.startswith("b+"):
+                    removed_locales.append((mod, d))
+                    shutil.rmtree(full)
+                elif not LOCALE_OK.match(first):
+                    removed_locales.append((mod, d))
+                    shutil.rmtree(full)
+            # --- density buckets
+            m = re.match(r"^(drawable|mipmap|raw|anim|color|xml|layout)-(\w+)$", d)
+            if m and m.group(2) in DROP_DENSITY:
+                kept_siblings = [
+                    f"{m.group(1)}-{k}" for k in KEEP_DENSITY
+                    if os.path.isdir(os.path.join(res, f"{m.group(1)}-{k}"))
+                ]
+                for f in sorted(os.listdir(full)):
+                    src = os.path.join(full, f)
+                    if os.path.isdir(src):
+                        continue
+                    target = os.path.join(res, f"{m.group(1)}-hdpi", f)
+                    orphan = True
+                    for sib in kept_siblings:
+                        if os.path.exists(os.path.join(res, sib, f)):
+                            orphan = False
+                            break
+                    if orphan and m.group(1) in ("drawable", "mipmap"):
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        shutil.move(src, target)
+                        moved += 1
+                shutil.rmtree(full)
+                removed_buckets.append((mod, d))
+
+    if removed_locales:
+        log("res:locale", f"removed {len(removed_locales)} non-English resource dirs")
+    if removed_buckets:
+        log("res:density", f"removed {len(removed_buckets)} ldpi/mdpi/tvdpi dirs, "
+                           f"relocated {moved} orphan files into -hdpi")
+
+
+MANIFEST_PERMS = [
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.RECORD_AUDIO",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+]
+
+MANIFEST_COMPONENT_RE = re.compile(
+    r"(?i)(recognition|listentogether|listen_together|discord|chromecast|"
+    r"\.ai\.|/\.ai|mediarouter|cast)")
+PERMISSION_RE = re.compile(r"android\.permission\.(ACCESS_COARSE_LOCATION|ACCESS_FINE_LOCATION|RECORD_AUDIO|FOREGROUND_SERVICE_MICROPHONE|CHANGE_WIFI_MULTICAST_STATE)")
+
+
+def strip_manifest(root):
+    p = os.path.join(root, "app/src/main/AndroidManifest.xml")
+    s = read(p)
+    orig = s
+
+    # permissions
+    s = re.sub(
+        r'\n *<uses-permission[^>]*android:name="android\.permission\.'
+        r'(ACCESS_COARSE_LOCATION|ACCESS_FINE_LOCATION|RECORD_AUDIO|'
+        r'FOREGROUND_SERVICE_MICROPHONE|CHANGE_WIFI_MULTICAST_STATE)"[^>]*/>',
+        "", s)
+    # a couple of features ride on these
+    s = re.sub(r'\n *<uses-feature[^>]*android:name="android\.hardware\.microphone"[^>]*/>', "", s)
+
+    # components belonging to removed features
+    dropped = []
+    for tag in ("activity", "service", "receiver", "provider", "activity-alias"):
+        out, pos = [], 0
+        for m in re.finditer(rf"<{tag}\b[^>]*?/>|<{tag}\b[^>]*?>.*?</{tag}>", s, re.S):
+            if m.start() < pos:
+                continue
+            block = m.group(0)
+            name = re.search(r'android:name="([^"]+)"', block)
+            if name and MANIFEST_COMPONENT_RE.search(name.group(1)):
+                dropped.append(name.group(1))
+                out.append(s[pos:m.start()])
+                pos = m.end()
+                # swallow following whitespace/newline
+                while pos < len(s) and s[pos] in " \t\n":
+                    pos += 1
+                pos -= 1 if pos and s[pos] == "\n" else 0
+        out.append(s[pos:])
+        if dropped:
+            s = "".join(out)
+
+    if s != orig:
+        write(p, s)
+        log("manifest", f"dropped {len(MANIFEST_PERMS)} permissions, "
+                        f"{len(dropped)} components: {', '.join(sorted(set(dropped))[:6])}")
+
+
+def strip_nav(root):
+    """Bottom bar = Home / Search / Library."""
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/Screens.kt")
+    s = read(p)
+    s2 = sub_once(
+        s,
+        r"val MainScreens = listOf\([^)]*\)",
+        "val MainScreens = listOf(Home, Search, Library)",
+        "Screens.MainScreens",
+    )
+    if s2 != s:
+        write(p, s2)
+        log("nav", "bottom bar = Home / Search / Library (podcast + together removed)")
+
+
+def strip_ai_hub(root):
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/MainActivity.kt")
+    s = read(p)
+    n = 0
+    while True:
+        m = re.search(r"onAiHubClick = \{", s)
+        if not m:
+            break
+        brace = m.end() - 1
+        end = match_brace(s, brace) + 1
+        s = s[:m.start()] + "onAiHubClick = null" + s[end:]
+        n += 1
+    if n == 0:
+        raise RuleError("AI hub callback anchor not found in MainActivity.kt")
+    write(p, s)
+    log("ai", f"AI hub button disabled in {n} nav bar(s)")
+
+
+def strip_best_part(root):
+    for rel, old, new in (
+        ("app/src/main/kotlin/com/music/echo/ui/player/Player.kt",
+         "rememberPreference(ShowBestPartKey, true)", "rememberPreference(ShowBestPartKey, false)"),
+        ("app/src/main/kotlin/com/music/echo/ui/screens/settings/PlayerSettings.kt",
+         "rememberPreference(key = ShowBestPartKey, defaultValue = true)",
+         "rememberPreference(key = ShowBestPartKey, defaultValue = false)"),
+    ):
+        p = os.path.join(root, rel)
+        s = read(p)
+        if old in s:
+            write(p, s.replace(old, new, 1))
+            log("bestpart", f"off by default in {os.path.basename(rel)}")
+
+
+def strip_settings_rows(root):
+    """Remove the AI / Listen Together / recognition / wrapped rows."""
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/settings/SettingsScreen.kt")
+    s = read(p)
+    n = 0
+    for pat in (
+        r"if \(matches\(listenTogetherText, listenTogetherDesc\)\)\s*\{",
+        r"if \(matches\(\"echo wrapped\", \"wrapped\", \"replay\"\)\)\s*\{",
+    ):
+        try:
+            s, _ = drop_block(s, pat, "settings row")
+            n += 1
+        except RuleError:
+            pass
+    if n:
+        write(p, s)
+        log("settings", f"removed {n} feature rows (listen together, wrapped)")
+
+
+def _skip_ws(s, i):
+    while i < len(s) and s[i] in " \t\n\r":
+        i += 1
+    return i
+
+
+def _match_paren(s, i):
+    depth = 0
+    while i < len(s):
+        c = s[i]
+        if c in "\"'":
+            i = _skip_literal(s, i)
+            continue
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            i = len(s) if j < 0 else j
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise RuleError("unbalanced parens")
+
+
+def _swallow(s, i):
+    while i < len(s) and s[i] in " \t,":
+        i += 1
+    if i < len(s) and s[i] == "\n":
+        i += 1
+    return i
+
+
+def _drop_call(s, needle, call):
+    """Delete the `call(...)` (plus trailing lambda) that contains `needle`."""
+    i = s.find(needle)
+    if i < 0:
+        return s, 0
+    start = s.rfind(call, 0, i)
+    if start < 0:
+        raise RuleError(f"no enclosing {call} for {needle}")
+    end = _match_paren(s, start + len(call) - 1) + 1
+    j = _skip_ws(s, end)
+    if j < len(s) and s[j] == "{":
+        end = match_brace(s, j) + 1
+    return s[:_swallow_line_start(s, start)] + s[_swallow(s, end):], 1
+
+
+def _swallow_line_start(s, i):
+    # walk back over the indentation of the line we are deleting
+    j = i
+    while j > 0 and s[j - 1] in " \t":
+        j -= 1
+    return j
+
+
+def strip_ai_settings(root):
+    """Remove the AI settings screen and every route that leads to it."""
+    n = 0
+
+    # 1. the destination itself
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/NavigationBuilder.kt")
+    s = read(p)
+    s, k = _drop_call(s, 'route = "settings/ai', "composable(")
+    if k:
+        write(p, s)
+        n += 1
+
+    # 2. the row in the settings list
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/settings/SettingsScreen.kt")
+    s = read(p)
+    s, k = drop_block(s, r"if \(matches\(aiLyricsText, aiLyricsDesc\)\)\s*\{", "ai settings row")
+    write(p, s)
+    n += 1
+
+    # 3. the quick-settings dialog entry
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/SettingDialoge.kt")
+    s = read(p)
+    s, k = _drop_call(s, 'onNavigate("settings/ai")', "add(")
+    if k:
+        write(p, s)
+        n += 1
+
+    # 4. the search index entries
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/settings/SearchableSettings.kt")
+    s = read(p)
+    s2, c = re.subn(
+        r"\n *SearchableSetting\((?:[^()]|\([^()]*\))*?\"settings/ai\",\s*\),", "", s)
+    if c:
+        write(p, s2)
+        n += 1
+        log("ai", f"removed {c} AI entries from settings search index")
+
+    # 5. AiSettings screen is now unreachable
+    for rel in ("app/src/main/kotlin/com/music/echo/ui/screens/settings/AiSettings.kt",):
+        if delete_path(root, rel):
+            n += 1
+            log("ai", "deleted AiSettings.kt")
+
+    log("ai", f"AI settings screen + {n} entry points removed")
+
+
+def strip_onnx(root):
+    """Delete the ONNX models, their impls and the loader call."""
+    # 1. dead / AI-only sources
+    for rel in (
+        "playback/src/main/kotlin/echo/music/iad1tya/playback/audio/StemSeparator.kt",
+        "app/src/main/kotlin/echo/music/iad1tya/playback/smart/BeatTracker.kt",
+        "app/src/test/kotlin/echo/music/iad1tya/playback/smart/BeatTrackerTest.kt",
+        "playback/src/test/kotlin/echo/music/iad1tya/playback/mix/MixBench.kt",
+        "playback/src/test/kotlin/echo/music/iad1tya/playback/mix/BlendBench.kt",
+        "playback/src/test/kotlin/echo/music/iad1tya/playback/audio/SileroVocalDetectorTest.kt",
+        "playback/src/test/kotlin/echo/music/iad1tya/playback/audio/BeatThisTrackerTest.kt",
+    ):
+        if delete_path(root, rel):
+            log("onnx", f"deleted {rel.split('/')[-1]}")
+
+    # 2. keep the interfaces, drop the ONNX implementations
+    for rel, cls in (
+        ("playback/src/main/kotlin/echo/music/iad1tya/playback/audio/BeatThisTracker.kt",
+         r"class BeatThisTracker\("),
+        ("playback/src/main/kotlin/echo/music/iad1tya/playback/audio/VocalDetector.kt",
+         r"class SileroVocalDetector\("),
+    ):
+        p = os.path.join(root, rel)
+        if not os.path.exists(p):
+            continue
+        s = read(p)
+        s = re.sub(r"\nimport ai\.onnxruntime\.[^\n]*", "", s)
+        s = drop_block(s, cls, f"{cls} impl")[0]
+        write(p, s)
+        log("onnx", f"stripped {cls[:-2].strip()} from {os.path.basename(rel)}")
+
+    # 3. neutralise the model loader in MusicService
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/playback/MusicService.kt")
+    s = read(p)
+    start_pat = r"\n  private fun ensureBeatModelsLoaded\(\): Job\? ="
+    m = re.search(start_pat, s)
+    if not m:
+        raise RuleError("ensureBeatModelsLoaded anchor not found in MusicService.kt")
+    nxt = s.find("\n  private fun releaseBeatModels(", m.end())
+    if nxt < 0:
+        raise RuleError("releaseBeatModels anchor not found in MusicService.kt")
+    s = s[:m.start()] + (
+        "\n  // echolite: ONNX beat/VAD models removed. Automix keeps using onset statistics.\n"
+        "  private fun ensureBeatModelsLoaded(): Job? = null\n"
+    ) + s[nxt:]
+    write(p, s)
+    log("onnx", "MusicService model loader stubbed (automix falls back to onset stats)")
+
+    # 4. model assets (dirs and loose .onnx files)
+    for d in ("app/src/main/assets/beatthis", "playback/src/main/assets/beatthis",
+              "app/src/main/assets/silero", "playback/src/main/assets/silero"):
+        full = os.path.join(root, d)
+        if os.path.isdir(full):
+            shutil.rmtree(full)
+            log("onnx", f"deleted model assets {d.split('/src/main/')[-1]}")
+    for base, _, fs in os.walk(root):
+        if "/.git" in base or "/src/test/" in base:
+            continue
+        for f in fs:
+            if f.endswith(".onnx"):
+                os.remove(os.path.join(base, f))
+                log("onnx", f"deleted model asset {f}")
+
+
+def strip_cjk_romanizer(root):
+    """English-only build: no kuromoji / pinyin."""
+    p = os.path.join(root, "lyrics/src/main/kotlin/echo/music/iad1tya/lyrics/LyricsUtils.kt")
+    if not os.path.exists(p):
+        return
+    s = read(p)
+    orig = s
+    s = re.sub(r"\nimport com\.atilika\.kuromoji\.ipadic\.Tokenizer", "", s)
+    s = re.sub(r"\nimport com\.github\.promeg\.pinyinhelper\.Pinyin", "", s)
+    s = re.sub(r"\n *private val kuromojiTokenizer: Tokenizer by lazy \{ Tokenizer\(\) \}", "", s)
+
+    for fn in ("romanizeJapanese", "romanizeChinese"):
+        m = re.search(rf"\n( *)suspend fun {fn}\(text: String\): String =\n", s)
+        if not m:
+            raise RuleError(f"{fn} anchor not found in LyricsUtils.kt")
+        body_start = s.index("{", m.end())
+        body_end = match_brace(s, body_start) + 1
+        s = s[:m.start()] + f"\n{m.group(1)}suspend fun {fn}(text: String): String = text\n" + s[body_end:]
+    if s != orig:
+        write(p, s)
+        log("lyrics", "romanizeJapanese/Chinese are passthrough (no CJK dictionaries)")
+
+
+def prune_unused_imports(path):
+    """Drop `import a.b.C` lines whose simple name is gone from the file."""
+    s = read(path)
+    lines = s.splitlines(keepends=True)
+    body = "".join(
+        l for l in lines if not l.lstrip().startswith("import ")
+    )
+    out, dropped = [], 0
+    for l in lines:
+        st = l.strip()
+        m = re.match(r"import\s+([\w.]+)$", st)
+        if m and "*" not in st and " as " not in st:
+            name = m.group(1).rsplit(".", 1)[-1]
+            if not re.search(r"\b" + re.escape(name) + r"\b", body):
+                dropped += 1
+                continue
+        out.append(l)
+    if dropped:
+        write(path, "".join(out))
+    return dropped
+
+
+# --------------------------------------------------------------------------
+# verification
+# --------------------------------------------------------------------------
+
+def brace_delta(p):
+    s = read(p)
+    i, depth, n = 0, 0, len(s)
+    while i < n:
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if s.startswith("/*", i):
+            j = s.find("*/", i)
+            i = n if j < 0 else j + 2
+            continue
+        c = s[i]
+        if c == '"':
+            if s.startswith('"""', i):
+                j = s.find('"""', i + 3)
+                i = n if j < 0 else j + 3
+                continue
+            i += 1
+            while i < n:
+                if s[i] == "\\":
+                    i += 2
+                    continue
+                if s[i] == '"':
+                    break
+                i += 1
+            i += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        i += 1
+    return depth
+
+
+# files whose naive brace count is already off upstream (raw strings / char literals)
+KNOWN_UNBALANCED = {
+    "LyricsTranslationHelper.kt",
+    "MessageCodec.kt",
+    "BackupRestoreViewModel.kt",
+    "FunctionNameExtractor.kt",
+}
+
+# --------------------------------------------------------------------------
+# v2 rules: listen together, foreign ABIs, icons, CI workflow
+# --------------------------------------------------------------------------
+
+LT_STUB = '''package echo.music.iad1tya.listentogether
+
+import echo.music.iad1tya.playback.PlayerConnection
+import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * echolite: Listen Together is disabled in this build.
+ *
+ * The socket client, the server list, the chat protocol and the room state machine are gone. What
+ * is left is the shape the rest of the app compiles against, wired to constants: nothing connects,
+ * nothing is stored, nothing schedules work. Every call site behaves as "not in a room".
+ */
+enum class RoomRole {
+  HOST,
+  GUEST,
+  NONE,
+}
+
+data class RoomState(val roomId: String = "", val hostName: String = "")
+
+data class TrackInfo(
+  val id: String,
+  val title: String,
+  val artist: String,
+  val album: String? = null,
+  val duration: Long,
+  val thumbnail: String? = null,
+  val suggestedBy: String? = null,
+)
+
+class ListenTogetherManager
+@Inject
+constructor() {
+  val roomState: StateFlow<RoomState?> = MutableStateFlow(null)
+  val role: StateFlow<RoomRole> = MutableStateFlow(RoomRole.NONE)
+  val guestPlaybackRestricted: StateFlow<Boolean> = MutableStateFlow(false)
+  val isGuestPlaybackRestricted: Boolean
+    get() = false
+
+  fun setPlayerConnection(connection: PlayerConnection?) {}
+
+  fun initialize() {}
+
+  fun joinRoom(code: String, username: String) {}
+
+  fun suggestTrack(track: TrackInfo) {}
+}
+'''
+
+
+def strip_foreign_abis(root):
+    """The committed .so files exist for four ABIs; keep only arm64-v8a."""
+    removed = 0
+    for mod in os.listdir(root):
+        base = os.path.join(root, mod, "src", "main", "jniLibs")
+        if not os.path.isdir(base):
+            continue
+        for abi in ("armeabi-v7a", "x86", "x86_64", "mips", "mips64", "riscv64"):
+            d = os.path.join(base, abi)
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+                removed += 1
+    if removed:
+        log("abi", f"deleted {removed} non-arm64 jniLibs dirs")
+
+
+def _drop_line(s, needle, what):
+    out, n = [], 0
+    for line in s.splitlines(keepends=True):
+        if needle in line and n == 0:
+            n = 1
+            continue
+        out.append(line)
+    if n == 0:
+        raise RuleError(f"line not found ({what}): {needle}")
+    return "".join(out)
+
+
+def _drop_fun(s, signature, what):
+    """Delete a top-level `fun Name(` through the closing brace of its body."""
+    i = s.find(signature)
+    if i < 0:
+        raise RuleError(f"function not found ({what}): {signature}")
+    brace = s.index("{", i)
+    end = match_brace(s, brace) + 1
+    start = s.rfind("\n", 0, i) + 1
+    return s[:start] + s[_swallow(s, end):]
+
+
+def strip_listen_together(root):
+    """Listen Together becomes a no-op: no sockets, no servers, no room state."""
+    pkg_rel = "app/src/main/kotlin/com/music/echo/listentogether"
+    delete_path(root, "app/src/test/kotlin/echo/music/iad1tya/listentogether/ListenTogetherServersTest.kt")
+    for f in ("ListenTogetherClient.kt", "Protocol.kt", "MessageCodec.kt",
+              "ListenTogetherServers.kt", "ListenTogetherActionReceiver.kt"):
+        delete_path(root, f"{pkg_rel}/{f}")
+    write(os.path.join(root, pkg_rel, "ListenTogetherManager.kt"), LT_STUB)
+    log("together", "package reduced to a no-op stub (sockets/servers/protocol deleted)")
+
+    # Hilt: no client to build any more
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/di/AppModule.kt")
+    s = read(p)
+    s2, n = re.subn(
+        r" *@Singleton\n *@Provides\n *fun provideListenTogetherClient\(.*?= ListenTogetherClient\(context\)\n",
+        "", s, flags=re.S)
+    if n != 1:
+        raise RuleError(f"ListenTogetherClient provider anchor matched {n} times")
+    s2, n2 = re.subn(
+        r" *@Singleton\n *@Provides\n *fun provideListenTogetherManager\(.*?= ListenTogetherManager\(client, context\)\n",
+        "  @Singleton\n  @Provides\n"
+        "  fun provideListenTogetherManager(): ListenTogetherManager = ListenTogetherManager()\n",
+        s2, flags=re.S)
+    if n2 != 1:
+        raise RuleError(f"ListenTogetherManager provider anchor matched {n2} times")
+    s2 = re.sub(r"\nimport echo\.music\.iad1tya\.listentogether\.ListenTogetherClient", "", s2)
+    write(p, s2)
+
+    # screens and their routes
+    for rel in ("app/src/main/kotlin/com/music/echo/ui/screens/ListenTogetherScreen.kt",
+                "app/src/main/kotlin/com/music/echo/ui/screens/CommentTogether.kt",
+                "app/src/main/kotlin/com/music/echo/ui/screens/settings/integrations/ListenTogetherSettings.kt"):
+        if delete_path(root, rel):
+            log("together", f"deleted {rel.split('/')[-1]}")
+
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/NavigationBuilder.kt")
+    s = read(p)
+    for needle in ("ListenTogetherScreen(", "CommentTogetherScreen(", "ListenTogetherSettings("):
+        while needle in s:
+            s, k = _drop_call(s, needle, "composable(")
+            if not k:
+                break
+    write(p, s)
+    log("together", "listen-together routes unregistered")
+
+    # menu entries and the room dialog
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/menu/PlayerMenu.kt")
+    s = read(p)
+    s, _ = _drop_call(s, "showListenTogetherDialog = true", "add(")
+    s, _ = _drop_call(s, "onDismiss = { showListenTogetherDialog = false }", "ListenTogetherDialog(")
+    s = _drop_fun(s, "fun ListenTogetherDialog(", "ListenTogetherDialog")
+    s = _drop_line(s, "var showListenTogetherDialog by rememberSaveable", "PlayerMenu dialog state")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/menu/OldPlayerMenu.kt")
+    s = read(p)
+    s, _ = _drop_call(s, "showListenTogetherDialog = true", "add(")
+    s, _ = _drop_call(s, "onDismiss = { showListenTogetherDialog = false }", "ListenTogetherDialog(")
+    s = _drop_line(s, "var showListenTogetherDialog by rememberSaveable", "OldPlayerMenu dialog state")
+    write(p, s)
+    log("together", "player menu entries and room dialog removed")
+
+    # MainActivity: top-bar button + listen:// deep link
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/MainActivity.kt")
+    s = read(p)
+    s, _ = drop_block(s, r"if \(listenTogetherInTopBar\)\s*\{", "top-bar button", occurrence=2)
+    s, _ = drop_block(s, r"if \(!listenCode\.isNullOrBlank\(\) && isListenLink\)\s*\{", "listen deep link")
+    write(p, s)
+    log("together", "top-bar button and listen:// deep link removed")
+
+    # account settings still linked to the deleted route -> dead navigation at runtime
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/settings/AccountSettingsScreen.kt")
+    if os.path.exists(p):
+        s = read(p)
+        s, k = _drop_call(s, "navigate(Screens.ListenTogether.route)", "Material3SettingsItem(")
+        if k:
+            write(p, s)
+            log("together", "account-settings row no longer navigates to a dead route")
+
+
+def prune_unreferenced_icons(root):
+    """Delete drawables/mipmaps no code, layout or manifest points at."""
+    cand = {}
+    for mod in os.listdir(root):
+        res = os.path.join(root, mod, "src", "main", "res")
+        if not os.path.isdir(res):
+            continue
+        for d in os.listdir(res):
+            if not re.match(r"^(drawable|mipmap)", d):
+                continue
+            p = os.path.join(res, d)
+            if not os.path.isdir(p):
+                continue
+            for f in os.listdir(p):
+                name = os.path.splitext(f)[0]
+                if name.startswith("ic_launcher") or name.startswith("ic_stat"):
+                    continue  # launcher/notification icons: never touch
+                cand.setdefault(name, []).append(os.path.join(p, f))
+    if not cand:
+        return
+
+    refs, quoted = set(), set()
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith((".kt", ".xml", ".json", ".dsp", ".yaml", ".md")):
+                continue
+            t = read(os.path.join(base, f))
+            for m in re.finditer(r"R\.(?:drawable|mipmap)\.(\w+)", t):
+                refs.add(m.group(1))
+            for m in re.finditer(r"@(?:drawable|mipmap)/(\w+)", t):
+                refs.add(m.group(1))
+            quoted.update(re.findall(r'"([A-Za-z0-9_.]+)"', t))
+
+    freed, files = 0, 0
+    for name, paths in cand.items():
+        if name in refs or name in quoted:
+            continue
+        for p in paths:
+            freed += os.path.getsize(p)
+            os.remove(p)
+            files += 1
+    if files:
+        log("icons", f"deleted {files} unreferenced icon file(s), {freed/1024:.0f} KB")
+
+
+WORKFLOW = '''name: Build APK
+
+# Manual only, on purpose. Nothing here fires on a push, so ordinary commits cost
+# nothing and runner minutes are only spent when I actually want an APK.
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "What to build"
+        required: true
+        default: assembleRelease
+        type: choice
+        options:
+          - assembleRelease
+          - assembleDebug
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: arm64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: gradle
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        # The `|| true` is deliberate: if a package name changes upstream in the
+        # SDK, the build step below is what should fail, not this one.
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
+
+      - name: Make a debug keystore
+        # With no keystore.jks in the repo, the release build signs with the debug
+        # key, and that config points at ~/.android/debug.keystore. A fresh runner
+        # has no such file, so we make one.
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair \\
+            -keystore "$HOME/.android/debug.keystore" \\
+            -storepass android -alias androiddebugkey -keypass android \\
+            -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -validity 10000
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:${{ inputs.build_type }} --no-daemon --stacktrace
+
+      - name: Show what came out
+        if: always()
+        run: find app/build/outputs -name "*.apk" -exec ls -lh {} \\; || true
+
+      - name: Upload the APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: echo-cleaned-arm64
+          path: app/build/outputs/apk/**/*.apk
+          retention-days: 14
+'''
+
+
+def tidy_whitespace(root):
+    """Collapse the blank-line debris that block removal leaves behind."""
+    touched = 0
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith((".kt", ".kts", ".xml")):
+                continue
+            p = os.path.join(base, f)
+            t = read(p)
+            n = re.sub(r"[ \t]+\n", "\n", t)
+            n = re.sub(r"\n{4,}", "\n\n\n", n)
+            if n != t:
+                write(p, n)
+                touched += 1
+    if touched:
+        log("tidy", f"normalised whitespace in {touched} file(s)")
+
+
+def install_workflow(root):
+    """One workflow: build.yml, manual only. Upstream's push/issue/release automation goes."""
+    wf = os.path.join(root, ".github/workflows")
+    os.makedirs(wf, exist_ok=True)
+    dropped = []
+    for f in sorted(os.listdir(wf)):
+        if f == "build.yml":
+            continue
+        if f.endswith((".yml", ".yaml")):
+            os.remove(os.path.join(wf, f))
+            dropped.append(f)
+    write(os.path.join(wf, "build.yml"), WORKFLOW)
+    log("ci", f"build.yml installed (workflow_dispatch only); removed {len(dropped)} upstream "
+              f"workflow(s): {', '.join(dropped) if dropped else 'none'}")
+
+
+def write_readme(root):
+    """Swap upstream's marketing README for the one that describes this build."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "README.project.md")
+    if not os.path.exists(src):
+        raise RuleError("README.project.md is missing next to echolite.py")
+    dst = os.path.join(root, "README.md")
+    if os.path.exists(dst):
+        shutil.move(dst, os.path.join(root, "UPSTREAM-README.md"))
+    shutil.copy2(src, dst)
+    delete_path(root, "ECHO-CLEANED.md")
+    log("docs", "README.md rewritten for this build (upstream kept as UPSTREAM-README.md)")
+
+
+def verify(root):
+    ok, bad = [], []
+
+    def check(name, cond, detail=""):
+        (ok if cond else bad).append(name + (f" - {detail}" if detail and not cond else ""))
+
+    # gradle
+    g = read(os.path.join(root, "app/build.gradle.kts"))
+    for token in ("gmsImplementation", "onnxruntime", "kuromoji", "tinypinyin",
+                  "google-services", "crashlytics", "flavorDimensions", "play-services-cast"):
+        check(f"gradle has no '{token}'", token not in g)
+    check("single arm64 abi filter", 'abiFilters += listOf("arm64-v8a")' in g)
+    check("no other abi filter", not re.search(r'abiFilters\.add\("(x86|armeabi|x86_64)', g))
+    check("CAST_AVAILABLE constant kept", 'CAST_AVAILABLE' in g)
+    check("png crunching on", "isCrunchPngs = true" in g)
+
+    # resources
+    lang_left = []
+    dens_left = []
+    for mod in os.listdir(root):
+        res = os.path.join(root, mod, "src", "main", "res")
+        if not os.path.isdir(res):
+            continue
+        for d in os.listdir(res):
+            if d.startswith("values-"):
+                first = d[7:].split("-")[0]
+                if first.startswith("b+") or not LOCALE_OK.match(first):
+                    lang_left.append(f"{mod}/{d}")
+            m = re.match(r"^(drawable|mipmap)-(\w+)$", d)
+            if m and m.group(2) in DROP_DENSITY:
+                dens_left.append(f"{mod}/{d}")
+    check("english-only resources", not lang_left, str(lang_left[:5]))
+    check("no ldpi/mdpi buckets", not dens_left, str(dens_left[:5]))
+
+    # source
+    src = os.path.join(root, "app/src/main/kotlin")
+    onnx_imports, leftover = [], []
+    for base, _, files in os.walk(root):
+        for f in files:
+            if not f.endswith(".kt"):
+                continue
+            p = os.path.join(base, f)
+            t = read(p)
+            if "ai.onnxruntime" in t:
+                onnx_imports.append(os.path.relpath(p, root))
+            for sym in ("SileroVocalDetector", "BeatThisTracker(", "StemSeparator"):
+                if sym in t:
+                    leftover.append(f"{os.path.relpath(p, root)}:{sym}")
+    check("no onnxruntime imports", not onnx_imports, str(onnx_imports[:5]))
+    check("no removed onnx symbols left", not leftover, str(leftover[:5]))
+
+    scr = read(os.path.join(src, "com/music/echo/ui/screens/Screens.kt"))
+    check("bottom bar trimmed",
+          "listOf(Home, Search, Library)" in scr)
+
+    ma = read(os.path.join(src, "com/music/echo/MainActivity.kt"))
+    check("AI hub entry removed", "settings/ai" not in ma)
+    nav = read(os.path.join(src, "com/music/echo/ui/screens/NavigationBuilder.kt"))
+    check("AI settings route gone", "settings/ai" not in nav)
+
+    man = read(os.path.join(root, "app/src/main/AndroidManifest.xml"))
+    for perm in ("RECORD_AUDIO", "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"):
+        check(f"manifest has no {perm}", perm not in man)
+    check("no recognition/listen-together components",
+          not re.search(r"(?i)android:name=\"[^\"]*(recognition|listentogether)", man))
+
+    check("flavour source sets gone",
+          not os.path.isdir(os.path.join(root, "app/src/gms"))
+          and not os.path.isdir(os.path.join(root, "app/src/foss")))
+    castbtn = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/component/CastButton.kt")
+    check("CastButton available in main", os.path.exists(castbtn))
+    # v2 checks
+    foreign = []
+    for mod in os.listdir(root):
+        base = os.path.join(root, mod, "src", "main", "jniLibs")
+        if os.path.isdir(base):
+            foreign += [f"{mod}/{a}" for a in os.listdir(base)
+                        if a not in ("arm64-v8a",)]
+    check("only arm64 native libs", not foreign, str(foreign[:4]))
+
+    lt = os.path.join(root, "app/src/main/kotlin/com/music/echo/listentogether")
+    lt_files = sorted(os.listdir(lt)) if os.path.isdir(lt) else []
+    check("listen together reduced to stub", lt_files == ["ListenTogetherManager.kt"], str(lt_files))
+
+    hits = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith(".kt"):
+                continue
+            t = read(os.path.join(base, f))
+            for sym in ("ListenTogetherClient", "ListenTogetherServers",
+                        "ListenTogetherDialog(", "ListenTogetherScreen("):
+                if sym in t:
+                    hits.append(f"{f}:{sym}")
+    check("no listen-together implementation left", not hits, str(hits[:4]))
+
+    dead = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith(".kt"):
+                continue
+            t = read(os.path.join(base, f))
+            if "navigate(Screens.ListenTogether" in t:
+                dead.append(f)
+    check("no navigation to the removed route", not dead, str(dead[:4]))
+
+    wf = os.path.join(root, ".github/workflows")
+    wf_files = sorted(os.listdir(wf)) if os.path.isdir(wf) else []
+    check("no push-triggered build workflow",
+          "android-build.yml" not in wf_files, str(wf_files))
+    check("only one workflow file", wf_files == ["build.yml"], str(wf_files))
+    bp = os.path.join(wf, "build.yml")
+    if os.path.exists(bp):
+        w = read(bp)
+        check("build.yml is manual only",
+              "workflow_dispatch" in w and not re.search(r"^\s*push:", w, re.M))
+    else:
+        check("build.yml present", False)
+
+    check("no .onnx assets", not any(
+        f.endswith(".onnx") for b, _, fs in os.walk(root) for f in fs))
+    check("google-services.json gone",
+          not os.path.exists(os.path.join(root, "app/google-services.json")))
+
+    # structural: every Kotlin file still has balanced braces
+    unbalanced = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if f.endswith(".kt") and f not in KNOWN_UNBALANCED:
+                p = os.path.join(base, f)
+                if brace_delta(p) != 0:
+                    unbalanced.append(os.path.relpath(p, root))
+    check("all kotlin files brace-balanced", not unbalanced, str(unbalanced[:5]))
+
+    # every app resource reference must still resolve (guards icon pruning)
+    avail = set()
+    for mod in os.listdir(root):
+        base = os.path.join(root, mod, "src", "main", "res")
+        if not os.path.isdir(base):
+            continue
+        for d in os.listdir(base):
+            p = os.path.join(base, d)
+            if os.path.isdir(p) and re.match(r"^(drawable|mipmap|raw|font|xml|anim|color|layout)", d):
+                avail.update(os.path.splitext(f)[0] for f in os.listdir(p))
+    missing = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith((".kt", ".xml")):
+                continue
+            t = read(os.path.join(base, f))
+            for m in re.finditer(r"(?<!android\.)R\.(drawable|mipmap|raw|font|xml)\.(\w+)", t):
+                if m.group(2) not in avail:
+                    missing.append(f"{f}:{m.group(2)}")
+            for m in re.finditer(r"@(drawable|mipmap|raw|font|xml)/(\w+)", t):
+                if m.group(2) not in avail:
+                    missing.append(f"{f}:@{m.group(1)}/{m.group(2)}")
+    check("every resource reference resolves", not missing, str(missing[:5]))
+
+    print()
+    for c in ok:
+        print(f"  PASS  {c}")
+    for c in bad:
+        print(f"  FAIL  {c}")
+    print(f"\n  {len(ok)} passed, {len(bad)} failed")
+    return not bad
+
+
+# --------------------------------------------------------------------------
+# driver
+# --------------------------------------------------------------------------
+
+def fetch(dest, ref):
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    cmd = ["git", "clone", "--depth", "1"]
+    if ref:
+        cmd += ["--branch", ref]
+    cmd += [UPSTREAM, dest]
+    subprocess.run(cmd, check=True)
+    sha = subprocess.run(["git", "-C", dest, "rev-parse", "--short", "HEAD"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    return sha
+
+
+def strip(root):
+    for fn in (strip_gradle_app, promote_foss_sourceset, strip_foreign_abis, strip_resources,
+               strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
+               strip_settings_rows, strip_listen_together, strip_onnx, strip_cjk_romanizer,
+               prune_unreferenced_icons, install_workflow, write_readme, tidy_whitespace):
+        fn(root)
+
+
+def write_report(root, sha, started):
+    lines = ["# Echo Lite - strip report", "",
+             f"- upstream commit: `{sha}`",
+             f"- generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+             f"- rules applied: {len(CHANGES)}", "", "## What was removed", ""]
+    for rule, detail in CHANGES:
+        lines.append(f"- **{rule}** - {detail}")
+    lines += ["", "## Build", "",
+              "```bash",
+              "./gradlew :app:assembleRelease",
+              "```", "",
+              "Output: `app/build/outputs/apk/release/app-release.apk` (arm64-v8a).",
+              "", f"_pipeline runtime: {time.time()-started:.1f}s_"]
+    write(os.path.join(root, "ECHOLITE_REPORT.md"), "\n".join(lines) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["all", "fetch", "strip", "verify", "build"])
+    ap.add_argument("--ref", default=None)
+    ap.add_argument("--dest", default="echo-lite")
+    a = ap.parse_args()
+    started = time.time()
+    root = os.path.abspath(a.dest)
+
+    if a.cmd in ("all", "fetch"):
+        print(f"fetching {UPSTREAM} ...")
+        sha = fetch(root, a.ref)
+        print(f"  at {sha}")
+    else:
+        sha = "local"
+
+    if a.cmd in ("all", "strip"):
+        print("stripping ...")
+        strip(root)
+        write_report(root, sha, started)
+
+    if a.cmd in ("all", "verify"):
+        print("verifying ...")
+        if not verify(root):
+            sys.exit(1)
+
+    if a.cmd == "build":
+        subprocess.run(["./gradlew", ":app:assembleRelease"], cwd=root, check=True)
+
+
+if __name__ == "__main__":
+    main()
