@@ -1,13 +1,18 @@
-# Echo Cleaned
+# Stripped music builds
 
-A build recipe for [Echo Music](https://github.com/EchoMusicApp/Echo-Music) that produces a lean,
-arm64 APK focused on music streaming and playback.
+Build recipes for lean, arm64 Android music players. This repository holds no copy of any app:
+every build clones upstream, applies a set of removal rules, verifies the result, and compiles.
+Upstream changes are picked up automatically — there is nothing to keep in sync by hand.
 
-This repository holds no copy of the app. Every build clones upstream, applies a set of removal
-rules, verifies the result, and compiles. Upstream changes are picked up automatically — there is
-nothing to keep in sync by hand.
+| Build | Upstream | Pipeline | Trigger |
+|---|---|---|---|
+| Echo Cleaned | [Echo Music](https://github.com/EchoMusicApp/Echo-Music) | `tools/echolite` | `v*` tags |
+| Laya Cleaned | [Laya](https://github.com/impin2rex/Laya) | `tools/layalite` | `laya-v*` tags |
 
-## How a build works
+Each has its own workflow and its own tag prefix, so one never starts the other. Both are manual
+too, from the Actions tab.
+
+## Echo Cleaned — how a build works
 
 ```
 upstream clone  →  strip  →  verify  →  gradle assembleRelease  →  APK

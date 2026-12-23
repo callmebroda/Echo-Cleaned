@@ -1,0 +1,103 @@
+name: Build Laya APK
+
+# Manual, or a laya-v* tag. Ordinary commits never build.
+on:
+  push:
+    tags:
+      - "laya-v*"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream tag, branch or SHA (blank = latest main)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_DIR: ${{ github.workspace }}/upstream
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_HOME: /usr/local/lib/android/sdk
+
+jobs:
+  apk:
+    name: arm64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out the recipe
+        uses: actions/checkout@v4
+
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - name: Install SDK, NDK and CMake
+        # Laya compiles C++ through externalNativeBuild, so the NDK is required
+        # here where the Echo pipeline never needed it.
+        run: |
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-37" "build-tools;37.0.0" > /dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;28.2.13676358" "cmake;3.22.1" > /dev/null 2>&1 || true
+          echo "ndk:"; ls "$ANDROID_SDK_ROOT/ndk" 2>/dev/null || true
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: laya-gradle-${{ hashFiles('tools/layalite/layalite.py') }}
+          restore-keys: laya-gradle-
+
+      - name: Python deps for the strip rules
+        run: pip install --quiet fonttools pillow
+
+      - name: Fetch upstream, strip it, check it
+        run: |
+          REF=""
+          if [ -n "${{ inputs.upstream_ref }}" ]; then REF="--ref ${{ inputs.upstream_ref }}"; fi
+          python3 tools/layalite/layalite.py all --dest "$UPSTREAM_DIR" $REF
+
+      - name: Make a debug keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -validity 10000
+
+      - name: Build
+        run: |
+          cd "$UPSTREAM_DIR"
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Show what came out
+        if: always()
+        run: |
+          find "$UPSTREAM_DIR/app/build/outputs" -name "*.apk" -exec ls -lh {} \; || true
+
+      - name: Upload the APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: laya-cleaned-arm64
+          path: ${{ env.UPSTREAM_DIR }}/app/build/outputs/apk/**/*.apk
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload the strip report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: laya-strip-report
+          path: ${{ env.UPSTREAM_DIR }}/LAYALITE_REPORT.md
+          if-no-files-found: ignore
+          retention-days: 14

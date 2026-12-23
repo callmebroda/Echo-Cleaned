@@ -1,0 +1,39 @@
+# layalite
+
+A strip pipeline for [Laya](https://github.com/impin2rex/Laya). Clones upstream, applies the
+removal rules, verifies, leaves a tree ready to build.
+
+## Commands
+
+```bash
+python3 layalite.py all              # fetch latest + strip + verify
+python3 layalite.py all --ref v1.10.1
+python3 layalite.py strip --dest ./x
+python3 layalite.py verify --dest ./x
+```
+
+## Rules
+
+| Group | Effect |
+|---|---|
+| `modules` | `:tv`, `:wearos`, `:desktopApp`, `:desktopUi` dropped from the build — phone APK only |
+| `gradle` | single variant, `arm64-v8a` only, `applicationId` set, release signed with the debug key |
+| `abi` | non-arm64 `jniLibs` deleted |
+| `res` | non-English `values-*` removed; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
+| `images` | PNGs over 100 KB re-encoded as WebP |
+| `fonts` | variable axes pinned except weight, glyphs subset to Latin |
+| `ci` | `build-laya.yml`, triggered by `laya-v*` tags or manually |
+
+## Notes
+
+Laya compiles C++ through `externalNativeBuild`, so the workflow installs the NDK and CMake —
+something the Echo pipeline never needed.
+
+Without a `keystore.properties` and keystore, upstream produces `app-release-unsigned.apk`, which
+cannot be installed. The `gradle` rule points the release build at the debug signing config so the
+artifact is installable.
+
+## Requirements
+
+Python 3, `fonttools` and `pillow` for the font and image rules. Building needs JDK 21, Android
+SDK 37, NDK and CMake 3.22.1.
