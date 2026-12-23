@@ -1,12 +1,7 @@
 name: Build APK
 
-# Manual only. Pushing a commit never starts a build.
-#
-# This repo holds the recipe, not the source. Every run clones upstream fresh,
-# strips it, checks the result, then builds. There is nothing to sync by hand:
-# whatever upstream has that day is what gets built.
+# A tag starts a build. Ordinary commits never do.
 on:
-  # A tag starts a build. Ordinary commits never do.
   push:
     tags:
       - "v*"
@@ -29,7 +24,10 @@ permissions:
   contents: read
 
 env:
-  UPSTREAM_DIR: ${{ github.workspace }}/../upstream
+  # Must stay inside the workspace: upload-artifact rejects paths with "..".
+  UPSTREAM_DIR: ${{ github.workspace }}/upstream
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_HOME: /usr/local/lib/android/sdk
 
 jobs:
   apk:
@@ -47,16 +45,19 @@ jobs:
           java-version: '21'
           distribution: temurin
 
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install SDK packages
-        # `|| true` on purpose: if a package name moves in the SDK, the build step
-        # below should be the thing that fails, not this one.
+        # The runner image already ships the Android SDK and cmdline-tools, so
+        # there is nothing to download here. `|| true` is deliberate: a renamed
+        # package should not fail the job - the build step decides that.
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-37" "build-tools;37.0.0" || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
+          echo "using $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
+          echo "installed:"; ls "$ANDROID_SDK_ROOT/platforms" 2>/dev/null || true
 
       - name: Gradle cache
         uses: actions/cache@v4
@@ -69,16 +70,16 @@ jobs:
             gradle-linux-
 
       - name: Fetch upstream, strip it, check it
-        # This is the whole pipeline: clone, apply every rule, verify 36 invariants.
-        # If upstream moved an anchor, this step fails here with the file and the
-        # pattern, before Gradle ever starts.
+        # The whole pipeline: clone, apply every rule, verify. If upstream moved
+        # an anchor this fails here with the file and the pattern, before Gradle
+        # ever starts.
         run: |
           REF=""
           if [ -n "${{ inputs.upstream_ref }}" ]; then REF="--ref ${{ inputs.upstream_ref }}"; fi
           python3 tools/echolite/echolite.py all --dest "$UPSTREAM_DIR" $REF
 
       - name: Make a debug keystore
-        # With no keystore.jks in the tree, the release build signs with the debug
+        # With no keystore.jks in the tree the release build signs with the debug
         # key, and that config points at ~/.android/debug.keystore.
         run: |
           mkdir -p "$HOME/.android"
@@ -105,6 +106,7 @@ jobs:
         with:
           name: echo-cleaned-arm64
           path: ${{ env.UPSTREAM_DIR }}/app/build/outputs/apk/**/*.apk
+          if-no-files-found: warn
           retention-days: 14
 
       - name: Upload the strip report
