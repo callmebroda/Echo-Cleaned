@@ -795,6 +795,34 @@ constructor() {
 '''
 
 
+def strip_module_flavours(root):
+    """Library modules keep their own gms/foss dimension; that makes :app ambiguous.
+
+    With the app on a single flavour, Gradle cannot choose between the two
+    variants of a library that still declares both.
+    """
+    touched = []
+    for mod in sorted(os.listdir(root)):
+        f = os.path.join(root, mod, "build.gradle.kts")
+        if mod == "app" or not os.path.exists(f):
+            continue
+        s = read(f)
+        if "flavorDimensions" not in s:
+            continue
+        orig = s
+        s = re.sub(r"\n *flavorDimensions \+= [^\n]*", "", s)
+        try:
+            s = drop_block(s, r"productFlavors\s*\{", f"{mod} productFlavors")[0]
+        except RuleError:
+            pass
+        s = re.sub(r'\n *"?gmsImplementation"?\([^\n]*\)[^\n]*', "", s)
+        if s != orig:
+            write(f, s)
+            touched.append(mod)
+    if touched:
+        log("flavours", f"dropped the gms/foss dimension from {', '.join(touched)}")
+
+
 APP_ID = "com.broda.echo"
 
 
@@ -1019,12 +1047,11 @@ def prune_unreferenced_icons(root):
 
 WORKFLOW = '''name: Build APK
 
-# Manual only. Pushing a commit never starts a build.
-#
-# This repo holds the recipe, not the source. Every run clones upstream fresh,
-# strips it, checks the result, then builds. There is nothing to sync by hand:
-# whatever upstream has that day is what gets built.
+# A tag starts a build. Ordinary commits never do.
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -1044,7 +1071,10 @@ permissions:
   contents: read
 
 env:
-  UPSTREAM_DIR: ${{ github.workspace }}/../upstream
+  # Must stay inside the workspace: upload-artifact rejects paths with "..".
+  UPSTREAM_DIR: ${{ github.workspace }}/upstream
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_HOME: /usr/local/lib/android/sdk
 
 jobs:
   apk:
@@ -1062,16 +1092,19 @@ jobs:
           java-version: '21'
           distribution: temurin
 
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install SDK packages
-        # `|| true` on purpose: if a package name moves in the SDK, the build step
-        # below should be the thing that fails, not this one.
+        # The runner image already ships the Android SDK and cmdline-tools, so
+        # there is nothing to download here. `|| true` is deliberate: a renamed
+        # package should not fail the job - the build step decides that.
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-37" "build-tools;37.0.0" || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
+          echo "using $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
+          echo "installed:"; ls "$ANDROID_SDK_ROOT/platforms" 2>/dev/null || true
 
       - name: Gradle cache
         uses: actions/cache@v4
@@ -1084,16 +1117,16 @@ jobs:
             gradle-linux-
 
       - name: Fetch upstream, strip it, check it
-        # This is the whole pipeline: clone, apply every rule, verify 36 invariants.
-        # If upstream moved an anchor, this step fails here with the file and the
-        # pattern, before Gradle ever starts.
+        # The whole pipeline: clone, apply every rule, verify. If upstream moved
+        # an anchor this fails here with the file and the pattern, before Gradle
+        # ever starts.
         run: |
           REF=""
           if [ -n "${{ inputs.upstream_ref }}" ]; then REF="--ref ${{ inputs.upstream_ref }}"; fi
           python3 tools/echolite/echolite.py all --dest "$UPSTREAM_DIR" $REF
 
       - name: Make a debug keystore
-        # With no keystore.jks in the tree, the release build signs with the debug
+        # With no keystore.jks in the tree the release build signs with the debug
         # key, and that config points at ~/.android/debug.keystore.
         run: |
           mkdir -p "$HOME/.android"
@@ -1106,7 +1139,8 @@ jobs:
         run: |
           cd "$UPSTREAM_DIR"
           chmod +x gradlew
-          ./gradlew :app:${{ inputs.build_type }} --no-daemon --stacktrace
+          # A tag-triggered run has no inputs, so default to release.
+          ./gradlew :app:${{ inputs.build_type || 'assembleRelease' }} --no-daemon --stacktrace
 
       - name: Show what came out
         if: always()
@@ -1119,6 +1153,7 @@ jobs:
         with:
           name: echo-cleaned-arm64
           path: ${{ env.UPSTREAM_DIR }}/app/build/outputs/apk/**/*.apk
+          if-no-files-found: warn
           retention-days: 14
 
       - name: Upload the strip report
@@ -1242,6 +1277,13 @@ def verify(root):
     for token in ("gmsImplementation", "onnxruntime", "kuromoji", "tinypinyin",
                   "google-services", "crashlytics", "flavorDimensions", "play-services-cast"):
         check(f"gradle has no '{token}'", token not in g)
+    leftover_flavours = []
+    for mod in os.listdir(root):
+        f = os.path.join(root, mod, "build.gradle.kts")
+        if mod != "app" and os.path.exists(f) and "flavorDimensions" in read(f):
+            leftover_flavours.append(mod)
+    check("no module keeps a flavour dimension", not leftover_flavours,
+          str(leftover_flavours))
     check("single arm64 abi filter", 'abiFilters += listOf("arm64-v8a")' in g)
     check("no other abi filter", not re.search(r'abiFilters\.add\("(x86|armeabi|x86_64)', g))
     check("CAST_AVAILABLE constant kept", 'CAST_AVAILABLE' in g)
@@ -1392,8 +1434,9 @@ def verify(root):
     bp = os.path.join(wf, "build.yml")
     if os.path.exists(bp):
         w = read(bp)
-        check("build.yml is manual only",
-              "workflow_dispatch" in w and not re.search(r"^\s*push:", w, re.M))
+        check("build.yml never builds on a branch push",
+              "workflow_dispatch" in w
+              and not re.search(r"push:\s*\n\s*branches:", w, re.M))
     else:
         check("build.yml present", False)
 
@@ -1499,7 +1542,8 @@ def fetch(dest, ref):
 
 
 def strip(root):
-    for fn in (strip_gradle_app, set_application_id, promote_foss_sourceset,
+    for fn in (strip_gradle_app, strip_module_flavours, set_application_id,
+               promote_foss_sourceset,
                strip_foreign_abis, strip_resources,
                strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
                strip_settings_rows, strip_listen_together, strip_onnx, strip_cjk_romanizer,
