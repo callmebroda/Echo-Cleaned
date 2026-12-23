@@ -176,6 +176,41 @@ def strip_app_gradle(root):
         log("gradle", f"single variant, arm64-v8a only, applicationId {APP_ID}, debug-signed release")
 
 
+def unlock_dolby(root):
+    """Let the Dolby Atmos switch exist on any device, off until the listener turns it on.
+
+    Upstream gates Atmos on a MediaCodecList walk: the source is only offered an
+    Atmos rendition when the phone reports an E-AC-3 decoder, and the settings
+    row is hidden when it does not. Both go; the listener's own switch stays.
+    """
+    p = os.path.join(root, "app/src/main/java/com/music/laya/data/sources/DeviceCodecs.kt")
+    s = read(p)
+    s = sub_once(
+        s,
+        r"val playsDolbyAtmos: Boolean\s*\n\s*get\(\) = forced \?: probed \?: "
+        r"probe\(\)\.also \{ probed = it \}",
+        "val playsDolbyAtmos: Boolean\n        get() = true",
+        "playsDolbyAtmos gate")
+    write(p, s)
+    log("dolby", "device codec probe bypassed - Atmos offered on any device")
+
+    p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
+    s = read(p)
+    s = sub_once(s, r"val dolbyAtmosSupported = host\.playsDolbyAtmos",
+                 "val dolbyAtmosSupported = true", "settings visibility")
+    write(p, s)
+    log("dolby", "Atmos switch shown on every device")
+
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/AppSettings.kt")
+    s = read(p)
+    s = sub_once(s, r"val dolbyAtmos = MutableStateFlow\(true\)",
+                 "val dolbyAtmos = MutableStateFlow(false)", "atmos default")
+    s = sub_once(s, r"prefs\.getBoolean\(KEY_DOLBY_ATMOS, true\)",
+                 "prefs.getBoolean(KEY_DOLBY_ATMOS, false)", "atmos persisted default")
+    write(p, s)
+    log("dolby", "Atmos off by default; the switch is the only thing that turns it on")
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -493,6 +528,14 @@ def verify(root):
     wf = os.path.join(root, ".github/workflows")
     check("build-laya.yml present", os.path.exists(os.path.join(wf, "build-laya.yml")))
 
+    dc = os.path.join(root, "app/src/main/java/com/music/laya/data/sources/DeviceCodecs.kt")
+    if os.path.exists(dc):
+        t = read(dc)
+        check("dolby not gated on the device", "get() = true" in t and "probe()" not in t.split("playsDolbyAtmos")[1][:200])
+    ss = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
+    if os.path.exists(ss):
+        check("dolby switch always shown", "val dolbyAtmosSupported = true" in read(ss))
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -518,7 +561,7 @@ def fetch(dest, ref):
 
 
 def strip(root):
-    for fn in (strip_settings, strip_app_gradle, strip_foreign_abis, strip_resources,
+    for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_foreign_abis, strip_resources,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
