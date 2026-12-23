@@ -1,110 +1,105 @@
-# Stripped music builds
+# Stream Clean
 
-Build recipes for lean, arm64 Android music players. This repository holds no copy of any app:
-every build clones upstream, applies a set of removal rules, verifies the result, and compiles.
-Upstream changes are picked up automatically — there is nothing to keep in sync by hand.
+Build recipes for lean, arm64 Android music players.
 
-| Build | Upstream | Pipeline | Trigger |
-|---|---|---|---|
-| Echo Cleaned | [Echo Music](https://github.com/EchoMusicApp/Echo-Music) | `tools/echolite` | `v*` tags |
-| Laya Cleaned | [Laya](https://github.com/impin2rex/Laya) | `tools/layalite` | `laya-v*` tags |
+This repository holds no copy of any app. Every build clones upstream, applies a set of removal
+rules, verifies the result, and compiles. Upstream changes are picked up automatically — there is
+nothing to keep in sync by hand.
 
-Each has its own workflow and its own tag prefix, so one never starts the other. Both are manual
-too, from the Actions tab.
+| Build | Upstream | Pipeline | Trigger | Package |
+|---|---|---|---|---|
+| Echo Cleaned | [Echo Music](https://github.com/EchoMusicApp/Echo-Music) | `tools/echolite` | `v*` tags | `com.broda.echo` |
+| Laya Cleaned | [Laya](https://github.com/impin2rex/Laya) | `tools/layalite` | `laya-v*` tags | `com.broda.laya` |
 
-## Echo Cleaned — how a build works
+Each has its own workflow and its own tag prefix, so one never starts the other. Both also run
+manually from the Actions tab.
+
+## How a build works
 
 ```
 upstream clone  →  strip  →  verify  →  gradle assembleRelease  →  APK
 ```
 
-1. `tools/echolite/echolite.py` clones `EchoMusicApp/Echo-Music` at the requested ref.
+1. The pipeline clones upstream at the requested ref.
 2. Each rule edits the tree. Every rule asserts its anchor first, so a moved function aborts the
    run with the file and pattern instead of producing a half-stripped tree.
-3. `verify` runs 40 checks over the result.
-4. Gradle builds the APK.
+3. `verify` runs its checks over the result.
+4. Gradle builds the APK, arm64-v8a only.
 
-## What it changes
+Both builds are release variants — R8 shrinking on, not debuggable. They are signed with a debug
+key generated per run, which makes the artifact installable but means each build carries a
+different signature; re-sign before installing an update over an earlier build.
 
-**Package.** Installs as `com.broda.echo`. The Kotlin namespace stays `echo.music.iad1tya`; the
-icon switcher and app shortcuts resolve component names from the real package at runtime.
+---
 
-**AI.** The AI hub button, the AI settings screen and its route, the search index entries, the
-quick-settings entry, the playlist generators, the weather artwork, and the Flow Neuroengine
-endpoints.
+## Echo Cleaned
 
-**Neural audio models.** `onnxruntime-android`, the beat tracker, the voice activity detector, the
-stem separator, and the `.onnx` model files. Auto-mix keeps working through its existing
-onset-statistics path. "Best part" is off by default and its backend is gone.
+A stripped build of Echo Music, scoped to music streaming and playback. Currently 28 MB.
 
-**Listen Together.** The socket client, server list, chat protocol, message codec, broadcast
-receiver and room state machine are deleted. `ListenTogetherManager` is a no-op stub that keeps the
-API the rest of the app compiles against: no connection, no polling, no coroutines, no state.
-Screens, routes, menu entries, the room dialog, the top-bar button, the deep link and the settings
-rows are removed.
+**Removed:** the AI hub, AI settings and playlist generation · ONNX runtime, beat/VAD models, stem
+separation and "best part" · Listen Together (client, protocol, screens, dialog, deep link — now a
+no-op stub) · Firebase, Crashlytics, Play Services, Cast · 58 non-English locales · three of four
+ABIs · unreferenced icons · Japanese and Chinese lyric dictionaries · store-listing art.
 
-**Analytics and Google.** Firebase, Crashlytics, Google Play Services and Cast. `google-services.json`
-is deleted, and the Cast stubs that upstream keeps in a separate flavour source set are promoted
-into `main`.
+**Kept:** the content-module engine with QuickJS, hi-res and FLAC playback, audio export, Audio Lab,
+signal path, equalizer, USB audio and the DSP chain.
 
-**Build dimensions.** `arm64-v8a` only. The abi and variant product flavours are removed and
-`CAST_AVAILABLE` is pinned to `false`.
+Cronet remains the media data source; it is Google's networking stack, not analytics.
 
-**Resources.** English only — 58 non-English `values-*` directories removed. Densities kept from
-`hdpi` to `xxxhdpi`; `ldpi`, `mdpi` and `tvdpi` removed, with orphaned files relocated into `-hdpi`.
+## Laya Cleaned
 
-**Dead weight.** Non-arm64 `jniLibs` (7.4 MB of prebuilt `.so`), unreferenced icon files (1.5 MB),
-the `kuromoji-ipadic` Japanese dictionary and `tinypinyin`. `romanizeJapanese` and `romanizeChinese`
-become passthrough.
+A stripped build of Laya, scoped to phone playback. Currently 28 MB, against 61 MB for upstream's
+arm64 build.
 
-**CI.** One workflow, `workflow_dispatch` only. Upstream's push, issue, label and release automation
-is removed, so a commit never starts a build.
+**Removed:** the TV, Wear OS and desktop modules from the build · the `dev`/`prod` flavour dimension ·
+two of three ABIs · non-English resources and the ldpi/mdpi buckets · 31 MB of font data, subset to
+Latin · store-listing art.
 
-## What it keeps
+**Changed:** the Dolby Atmos switch is available on every device rather than only where the codec
+list reports an E-AC-3 decoder, and defaults to off — so a FLAC copy is served until it is turned on.
 
-The content-module engine and its QuickJS runtime, hi-res and FLAC playback, audio export, the
-Audio Lab and signal path view, the equalizer, USB audio, and the DSP chain. `ffmpeg-kit-audio`
-stays because audio export depends on it.
+**Untouched:** Tidal, Qobuz and the addon path are byte-identical to upstream. Automix and karaoke
+are as upstream.
+
+---
 
 ## Running a build
 
-**Actions → Build APK → Run workflow.**
+Actions → pick a workflow → Run workflow. Both accept an optional `upstream_ref` (tag, branch or
+commit; blank builds the latest `main`). Artifacts: the APK, plus a report of what that run removed.
 
-| Input | Meaning |
-|---|---|
-| `upstream_ref` | Tag, branch or commit. Blank builds the latest `main`. |
-| `build_type` | `assembleRelease` or `assembleDebug`. |
-
-Artifacts: `echo-cleaned-arm64` (the APK) and `strip-report` (what that run removed).
+Pushing a commit never starts a build.
 
 ## Building locally
 
-JDK 21, Android SDK 37, Python 3 with no extra packages.
+JDK 21, Android SDK 37, Python 3 with `fonttools` and `pillow`. Laya additionally needs the NDK and
+CMake 3.22.1.
 
 ```bash
-git clone https://github.com/callmebroda/Echo-Cleaned.git
-cd Echo-Cleaned
+git clone https://github.com/callmebroda/Stream-Clean.git
+cd Stream-Clean
 
+# Echo
 python3 tools/echolite/echolite.py all --dest ../echo-work
-cd ../echo-work
-./gradlew :app:assembleRelease
-```
+cd ../echo-work && ./gradlew :app:assembleRelease
 
-The APK lands in `app/build/outputs/apk/release/`. With no `keystore.jks` present, the release build
-signs with the debug key.
+# Laya
+python3 tools/layalite/layalite.py all --dest ../laya-work
+cd ../laya-work && ./gradlew :app:assembleRelease
+```
 
 ## Changing a rule
 
-Rules live in `tools/echolite/echolite.py` and are ordered. When upstream moves something, the run
+Rules live in the pipeline for each build and are ordered. When upstream moves something, the run
 stops at the first rule whose anchor no longer matches:
 
 ```
 RuleError: anchor not found (AI hub): onAiHubClick = {
 ```
 
-Update that pattern and run again. `python3 tools/echolite/echolite.py verify --dest <tree>` checks
-an existing tree without rebuilding it.
+Update that pattern and run again. `verify --dest <tree>` checks an existing tree without
+rebuilding it.
 
 ## Licence
 
-Upstream is GPL-3.0. Anything this produces is too. See [LICENSE](LICENSE).
+Both upstreams are GPL-3.0, so anything these produce is too. See [LICENSE](LICENSE).
