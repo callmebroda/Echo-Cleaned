@@ -35,7 +35,7 @@ jobs:
           cache: gradle
 
       - name: Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Install SDK packages
         # The `|| true` is deliberate: if a package name changes upstream in the
