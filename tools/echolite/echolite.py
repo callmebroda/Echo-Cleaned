@@ -761,13 +761,25 @@ data class TrackInfo(
   val suggestedBy: String? = null,
 )
 
+data class SuggestionReceivedPayload(
+  val suggestionId: String = "",
+  val fromUserId: String = "",
+  val fromUsername: String = "",
+  val trackInfo: TrackInfo? = null,
+)
+
 class ListenTogetherManager
 @Inject
 constructor() {
   val roomState: StateFlow<RoomState?> = MutableStateFlow(null)
   val role: StateFlow<RoomRole> = MutableStateFlow(RoomRole.NONE)
   val guestPlaybackRestricted: StateFlow<Boolean> = MutableStateFlow(false)
+  val pendingSuggestions: StateFlow<List<SuggestionReceivedPayload>> = MutableStateFlow(emptyList())
   val isGuestPlaybackRestricted: Boolean
+    get() = false
+  val isInRoom: Boolean
+    get() = false
+  val isHost: Boolean
     get() = false
 
   fun setPlayerConnection(connection: PlayerConnection?) {}
@@ -777,6 +789,8 @@ constructor() {
   fun joinRoom(code: String, username: String) {}
 
   fun suggestTrack(track: TrackInfo) {}
+
+  fun requestSync() {}
 }
 '''
 
@@ -1120,6 +1134,47 @@ def write_readme(root):
     log("docs", "README.md rewritten for this build (upstream kept as UPSTREAM-README.md)")
 
 
+def prune_dangling_imports(root):
+    """Remove imports whose symbol no longer exists anywhere in the tree.
+
+    Kotlin fails the build on an unresolved import, so deleting a file without
+    deleting the imports that pointed at it breaks compilation silently until CI.
+    """
+    ours = ("echo.music.iad1tya", "com.music.echo")
+    kt = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if f.endswith(".kt"):
+                kt.append(os.path.join(base, f))
+
+    texts = {p: read(p) for p in kt}
+    bodies = {}
+    for p, t in texts.items():
+        bodies[p] = "\n".join(l for l in t.splitlines() if not l.lstrip().startswith("import "))
+
+    removed = 0
+    for p, t in texts.items():
+        lines = t.splitlines(keepends=True)
+        out, changed = [], False
+        for line in lines:
+            st = line.strip()
+            m = re.match(r"import\s+([\w.]+)$", st)
+            if m and m.group(1).startswith(ours) and " as " not in st and "*" not in st:
+                name = m.group(1).rsplit(".", 1)[-1]
+                # does the name survive anywhere outside import lines?
+                if not any(re.search(r"\b" + re.escape(name) + r"\b", b) for b in bodies.values()):
+                    removed += 1
+                    changed = True
+                    continue
+            out.append(line)
+        if changed:
+            write(p, "".join(out))
+    if removed:
+        log("imports", f"removed {removed} import(s) pointing at deleted code")
+
+
 def verify(root):
     ok, bad = [], []
 
@@ -1218,6 +1273,36 @@ def verify(root):
                     hits.append(f"{f}:{sym}")
     check("no listen-together implementation left", not hits, str(hits[:4]))
 
+    # every member the app reads off the manager must exist on the stub
+    stub_path = os.path.join(lt, "ListenTogetherManager.kt")
+    if os.path.exists(stub_path):
+        stub = read(stub_path)
+        members = set(re.findall(r"\b(?:val|var|fun)\s+(\w+)", stub))
+        used, missing_members = set(), set()
+        for base, _, fs in os.walk(root):
+            if "/.git" in base:
+                continue
+            for f in fs:
+                if not f.endswith(".kt"):
+                    continue
+                for line in read(os.path.join(base, f)).splitlines():
+                    if "listenTogetherManager" not in line and "LocalListenTogetherManager" not in line:
+                        continue
+                    for m in re.finditer(
+                            r"(?:listenTogetherManager|LocalListenTogetherManager\.current)\??\.(\w+)",
+                            line):
+                        used.add(m.group(1))
+                    if "let {" in line:
+                        for m in re.finditer(r"\bit\.(\w+)", line):
+                            used.add(m.group(1))
+        used.discard("current")
+        # stdlib / flow helpers, not manager members
+        used -= {"let", "run", "also", "apply", "takeIf", "takeUnless",
+                 "collectAsState", "value", "first", "map", "size", "isNotEmpty"}
+        missing_members = {u for u in used if u not in members}
+        check("stub covers every manager member used", not missing_members,
+              str(sorted(missing_members)))
+
     dead = []
     for base, _, fs in os.walk(root):
         if "/.git" in base:
@@ -1286,6 +1371,35 @@ def verify(root):
                     missing.append(f"{f}:@{m.group(1)}/{m.group(2)}")
     check("every resource reference resolves", not missing, str(missing[:5]))
 
+    dangling = []
+    all_bodies = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if f.endswith(".kt"):
+                t = read(os.path.join(base, f))
+                all_bodies.append("\n".join(l for l in t.splitlines()
+                                            if not l.lstrip().startswith("import ")))
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith(".kt"):
+                continue
+            for line in read(os.path.join(base, f)).splitlines():
+                st = line.strip()
+                m = re.match(r"import\s+([\w.]+)$", st)
+                if not m:
+                    continue
+                full = m.group(1)
+                if not full.startswith(("echo.music.iad1tya", "com.music.echo")):
+                    continue
+                name = full.rsplit(".", 1)[-1]
+                if not any(re.search(r"\b" + re.escape(name) + r"\b", b) for b in all_bodies):
+                    dangling.append(f"{f}:{name}")
+    check("no dangling imports", not dangling, str(dangling[:5]))
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -1319,7 +1433,8 @@ def strip(root):
     for fn in (strip_gradle_app, promote_foss_sourceset, strip_foreign_abis, strip_resources,
                strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
                strip_settings_rows, strip_listen_together, strip_onnx, strip_cjk_romanizer,
-               prune_unreferenced_icons, install_workflow, write_readme, tidy_whitespace):
+               prune_unreferenced_icons, install_workflow, write_readme, prune_dangling_imports,
+               tidy_whitespace):
         fn(root)
 
 
