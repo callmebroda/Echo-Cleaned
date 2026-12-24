@@ -299,8 +299,14 @@ def delete_ai_and_together(root):
     """Delete the AI, AI content filter and Together packages outright."""
     removed = []
     for rel in (
-        "app/src/main/kotlin/re/muwmix/yuma/ai",
-        "app/src/main/kotlin/re/muwmix/yuma/aicontentfilter",
+        # AiLyricsDocument.kt and AiModels.kt stay: the standard lyrics translator
+        # uses their segment/document and config types, which are plain data.
+        "app/src/main/kotlin/re/muwmix/yuma/ai/AiTextService.kt",
+        "app/src/main/kotlin/re/muwmix/yuma/ai/AiLyricsTranslator.kt",
+        "app/src/main/kotlin/re/muwmix/yuma/ai/AiJsonUtils.kt",
+        "app/src/main/kotlin/re/muwmix/yuma/ai/AiIntegrationSettingsViewModel.kt",
+        # aicontentfilter stays: it is the "block AI-generated music" filter, and its
+        # store is injected into about twenty classes through Hilt.
         "app/src/main/kotlin/re/muwmix/yuma/together",
         "app/src/main/kotlin/re/muwmix/yuma/playback/together",
         "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/integrations/AiIntegrationSettings.kt",
