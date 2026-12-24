@@ -295,6 +295,31 @@ def disable_ai_and_together(root):
     log("ai/together", "routes and UI entries removed")
 
 
+def patch_ai_call_sites(root):
+    """The two places that still called the deleted AI service."""
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/lyrics/language/LyricsTranslationUseCase.kt")
+    if os.path.exists(p):
+        t = read(p)
+        a = t.index("override suspend fun translateAi(")
+        b = t.index("override suspend fun onAiTranslationFailed()")
+        t = t[:a] + ("override suspend fun translateAi(lyrics: String, targetLanguage: String): String = lyrics\n\n  ") + t[b:]
+        t = t.replace("import re.muwmix.yuma.ai.AiLyricsTranslator\n", "")
+        write(p, t)
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/library/RefreshLibraryTopMixesUseCase.kt")
+    if os.path.exists(p):
+        t = read(p)
+        a = t.index("private suspend fun requestAiMixes(")
+        b = t.index("private fun parseGeneratedMixes(")
+        t = t[:a] + ("private suspend fun requestAiMixes(\n"
+                     "            config: AiServiceConfig,\n"
+                     "            candidates: List<ValidatedTopMixSong>,\n"
+                     "        ): List<GeneratedLibraryTopMix> = emptyList()\n\n        ") + t[b:]
+        t = t.replace("import re.muwmix.yuma.ai.AiTextService\n", "")
+        write(p, t)
+    log("ai", "remaining AI call sites patched to no-ops")
+
+
 def delete_ai_and_together(root):
     """Delete the AI, AI content filter and Together packages outright."""
     removed = []
@@ -307,8 +332,6 @@ def delete_ai_and_together(root):
         "app/src/main/kotlin/re/muwmix/yuma/ai/AiIntegrationSettingsViewModel.kt",
         # aicontentfilter stays: it is the "block AI-generated music" filter, and its
         # store is injected into about twenty classes through Hilt.
-        "app/src/main/kotlin/re/muwmix/yuma/together",
-        "app/src/main/kotlin/re/muwmix/yuma/playback/together",
         "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/integrations/AiIntegrationSettings.kt",
         "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/together",
     ):
@@ -509,6 +532,11 @@ jobs:
           set -e
           if [ "${{ github.event_name }}" = "push" ]; then
             # our own tag names the release; the source comes from upstream's main
+            if gh release view "${{ github.ref_name }}" > /dev/null 2>&1; then
+              echo "already published: ${{ github.ref_name }}"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "build=true" >> "$GITHUB_OUTPUT"
             echo "ref=" >> "$GITHUB_OUTPUT"
             echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
@@ -525,7 +553,7 @@ jobs:
             '[.[] | select(.tag_name | test("^v?[0-9]"))][0].tag_name')
           if [ -z "$TAG" ]; then echo "no upstream release found"; exit 1; fi
           VER="${TAG#v}"
-          REL="yuma-$VER"
+          REL="yuma-v$VER"
           if gh release view "$REL" > /dev/null 2>&1; then
             echo "upstream $TAG already built as $REL"
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -727,7 +755,7 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, promote_foss_sourceset, disable_ai_and_together,
-               delete_ai_and_together,
+               delete_ai_and_together, patch_ai_call_sites,
                strip_foreign_abis, strip_resources,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
