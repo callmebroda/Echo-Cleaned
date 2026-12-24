@@ -2,7 +2,7 @@
 
 Build recipes for three Android music players, each stripped down to what I actually use.
 
-Nothing from either app lives in this repository. A build clones upstream, applies the removal
+Nothing from any of the apps lives in this repository. A build clones upstream, applies the removal
 rules, checks the result, and compiles. When upstream changes, the next build picks it up — there
 is nothing to sync by hand.
 
@@ -12,8 +12,8 @@ is nothing to sync by hand.
 | Laya Cleaned | [Laya](https://github.com/impin2rex/Laya) | `tools/layalite` | `laya-v*` | `com.broda.laya` |
 | Yuma Cleaned | [YumaPlayer](https://github.com/MuwMx/YumaPlayer) | `tools/yumalite` | `yuma-v*` | `com.broda.yuma` |
 
-Each has its own workflow and its own tag prefix. One never starts the other, and neither runs on
-a plain commit.
+Each has its own workflow and its own tag prefix. One never starts another, and none of them run
+on a plain commit.
 
 ## How a build works
 
@@ -25,7 +25,7 @@ The pipeline clones upstream at the ref you ask for, applies the rules, runs its
 the tree to Gradle. Rules are anchored: if upstream moves a function, the run stops and names the
 file and the pattern rather than producing a half-stripped tree.
 
-Both outputs are release builds — R8 shrinking on, not debuggable — for arm64 only. They are signed
+All three outputs are release builds — R8 shrinking on, not debuggable — for arm64 only. They are signed
 with a debug key generated fresh on each run, so every build carries a different signature. Re-sign
 before installing one over another.
 
@@ -60,21 +60,28 @@ YumaPlayer, built for the phone alone.
 
 **Removed:** the gms and tv source sets · the distribution, device and ABI flavour dimensions ·
 non-English resources and the low-density buckets · unreferenced icons · most of the bundled font
-data, subset to Latin.
+data, subset to Latin · the AI settings screen, its routes and its rows · the AI translation
+service · the Together settings screen, its routes and its rows.
 
 **Changed:** the app installs as `com.broda.yuma` and reports itself as the foss, mobile, arm64
 variant — the fields its code reads for those values are still set.
 
-**Left alone:** Spotify, Last.fm, ListenBrainz, Discord presence and the addon sources.
+**Left alone:** the Together playback code, the AI-content filter, Spotify, Last.fm, ListenBrainz,
+Discord presence and the addon sources.
 
 ---
 
 ## Running a build
 
-Actions → choose a workflow → Run workflow. Both take an optional `upstream_ref`: a tag, branch or
-commit. Leave it empty for the latest `main`.
+Actions → choose a workflow → Run workflow. All three take an optional `upstream_ref`: a tag, branch
+or commit. Leave it empty for the latest `main`.
 
-Two artifacts come out: the APK, and a report of what that run removed.
+Two artifacts come out: the APK, and a report of what that run removed. A successful build is also
+published to Releases, named after the upstream version — `echo-v1.4.12`, `laya-v1.10.1`,
+`yuma-v1.3.0`. Rebuilding the same version replaces the asset rather than adding a second one.
+
+Each workflow also runs on a daily schedule. It looks for a new upstream release, and builds that
+tag only if no release for it exists yet.
 
 ## Building locally
 
@@ -90,6 +97,9 @@ cd ../echo-work && ./gradlew :app:assembleRelease
 
 python3 tools/layalite/layalite.py all --dest ../laya-work
 cd ../laya-work && ./gradlew :app:assembleRelease
+
+python3 tools/yumalite/yumalite.py all --dest ../yuma-work
+cd ../yuma-work && ./gradlew :app:assembleRelease
 ```
 
 ## Changing a rule
@@ -106,4 +116,4 @@ rebuilding.
 
 ## Licence
 
-Both upstreams are GPL-3.0, so these builds are too. See [LICENSE](LICENSE).
+All three upstreams are GPL-3.0, so these builds are too. See [LICENSE](LICENSE).
