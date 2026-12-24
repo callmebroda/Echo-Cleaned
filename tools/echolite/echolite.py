@@ -172,7 +172,7 @@ def filter_locales(root):
     if "localeFilters" in s:
         return
     s2 = re.sub(r"(\n *compileSdk = \d+\n)",
-                r"\1    androidResources { localeFilters += listOf(\"en\") }\n", s, count=1)
+                r'\1    androidResources { localeFilters += listOf("en") }\n', s, count=1)
     if s2 == s:
         raise RuleError("compileSdk anchor not found for locale filter")
     write(p, s2)
