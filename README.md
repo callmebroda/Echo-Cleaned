@@ -8,7 +8,7 @@ is nothing to sync by hand.
 
 | Build | Upstream | Pipeline | Tag | Package |
 |---|---|---|---|---|
-| Echo Cleaned | [Echo Music](https://github.com/EchoMusicApp/Echo-Music) | `tools/echolite` | `v*` | `com.broda.echo` |
+| Echo Cleaned | [Echo Music](https://github.com/EchoMusicApp/Echo-Music) | `tools/echolite` | `echo-v*` | `com.broda.echo` |
 | Laya Cleaned | [Laya](https://github.com/impin2rex/Laya) | `tools/layalite` | `laya-v*` | `com.broda.laya` |
 | Yuma Cleaned | [YumaPlayer](https://github.com/MuwMx/YumaPlayer) | `tools/yumalite` | `yuma-v*` | `com.broda.yuma` |
 

@@ -5,7 +5,7 @@ name: Build APK
 on:
   push:
     tags:
-      - "v*"
+      - "echo-v*"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -49,6 +49,11 @@ jobs:
           # A tag push always builds, under its own name.
           if [ "${{ github.event_name }}" = "push" ]; then
             # our own tag names the release; the source comes from upstream's main
+            if gh release view "${{ github.ref_name }}" > /dev/null 2>&1; then
+              echo "already published: ${{ github.ref_name }}"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "build=true" >> "$GITHUB_OUTPUT"
             echo "ref=" >> "$GITHUB_OUTPUT"
             echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
@@ -66,7 +71,7 @@ jobs:
             '[.[] | select(.tag_name | test("^v?[0-9]"))][0].tag_name')
           if [ -z "$TAG" ]; then echo "no upstream release found"; exit 1; fi
           VER="${TAG#v}"
-          REL="echo-$VER"
+          REL="echo-v$VER"
           if gh release view "$REL" > /dev/null 2>&1; then
             echo "upstream $TAG already built as $REL"
             echo "build=false" >> "$GITHUB_OUTPUT"
