@@ -169,6 +169,9 @@ def strip_app_gradle(root):
     )
     s = sub_once(s, r"(\n *minSdk = \d+\n)", "\\1" + fields, "minSdk anchor")
 
+    # gms-only dependencies: their configuration disappears with the flavour
+    s = re.sub(r'\n *add\("gms(?:Implementation|Api|CompileOnly)"[^\n]*', "", s)
+
     if s != orig:
         write(p, s)
         log("gradle", f"one variant, arm64-v8a only, applicationId {APP_ID}")
@@ -387,8 +390,9 @@ jobs:
         run: |
           set -e
           if [ "${{ github.event_name }}" = "push" ]; then
+            # our own tag names the release; the source comes from upstream's main
             echo "build=true" >> "$GITHUB_OUTPUT"
-            echo "ref=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "ref=" >> "$GITHUB_OUTPUT"
             echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -542,6 +546,8 @@ def verify(root):
     check("no flavour dimension", "flavorDimensions" not in g and not re.search(r"productFlavors\s*\{", g))
     check("single arm64 abi filter", 'abiFilters += listOf("arm64-v8a")' in g)
     check("flavour fields kept", '"DISTRIBUTION"' in g and '"DEVICE"' in g and '"ARCHITECTURE"' in g)
+    check("no flavour-scoped dependencies",
+          not re.search(r'\bgms(?:Implementation|Api|CompileOnly)\b', g))
 
     for d in ("app/src/gms", "app/src/foss", "app/src/tv"):
         check(f"{d} removed", not os.path.isdir(os.path.join(root, d)))
