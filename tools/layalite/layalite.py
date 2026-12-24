@@ -715,7 +715,7 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
-               strip_ai_stack, strip_foreign_abis, strip_resources, filter_locales,
+               strip_foreign_abis, strip_resources, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
