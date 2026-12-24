@@ -256,6 +256,9 @@ def disable_ai_and_together(root):
             raise RuleError(f"route not found: {route}")
         end = match_brace(s, s.index("{", m.end() - 1)) + 1
         s = s[:m.start()] + s[end:]
+    # the imports of the screens whose routes were just removed
+    s = re.sub(r"\nimport re\.muwmix\.yuma\.ui\.screens\.settings\.AiIntegrationSettings", "", s)
+    s = re.sub(r"\nimport re\.muwmix\.yuma\.ui\.screens\.settings\.MusicTogetherScreen", "", s)
     write(nav, s)
 
     # the settings row that opened the AI screen
