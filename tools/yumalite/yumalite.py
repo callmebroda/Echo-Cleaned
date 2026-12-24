@@ -200,8 +200,54 @@ def promote_foss_sourceset(root):
             log("flavours", f"deleted {d} source set")
 
 
+def _match_paren(s, i):
+    depth = 0
+    while i < len(s):
+        c = s[i]
+        if c in "\"'":
+            i = _skip_literal(s, i)
+            continue
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            i = len(s) if j < 0 else j
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise RuleError("unbalanced parens")
+
+
+def _drop_enclosing(s, needle, opener, what):
+    """Delete the opener(...) or opener { ... } block that contains `needle`."""
+    i = s.find(needle)
+    if i < 0:
+        raise RuleError(f"{what}: needle not found")
+    start = s.rfind(opener, 0, i)
+    if start < 0:
+        raise RuleError(f"{what}: no enclosing {opener}")
+    if opener.rstrip().endswith("{"):
+        end = match_brace(s, s.index("{", start)) + 1
+    else:
+        end = _match_paren(s, start + len(opener) - 1) + 1
+    k = start
+    while k > 0 and s[k - 1] in " \t":
+        k -= 1
+    if k == 0 or s[k - 1] == "\n":
+        start = k
+    j = end
+    while j < len(s) and s[j] in " \t,":
+        j += 1
+    if j < len(s) and s[j] == "\n":
+        j += 1
+    return s[:start] + s[j:]
+
+
 def disable_ai_and_together(root):
-    """Remove the AI and Together settings screens and the routes into them."""
+    """Take the AI and Together screens out of the UI entirely."""
     nav = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/navigation/NavigationSettingsRoutes.kt")
     s = read(nav)
     for route in ("settings/ai_integration", "settings/music_together"):
@@ -211,24 +257,42 @@ def disable_ai_and_together(root):
         end = match_brace(s, s.index("{", m.end() - 1)) + 1
         s = s[:m.start()] + s[end:]
     write(nav, s)
-    log("ai/together", "settings routes removed")
 
-    targets = (
-        "app/src/main/kotlin/re/muwmix/yuma/ui/menu/player/PlayerMenuActionGrid.kt",
-        "app/src/main/kotlin/re/muwmix/yuma/ui/player/host/NavigationToolbarBridge.kt",
-        "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/SettingsDataBuilders.kt",
-        "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/account/AccountSettings.kt",
-    )
-    for rel in targets:
-        p = os.path.join(root, rel)
-        if not os.path.exists(p):
-            continue
-        t = read(p)
-        t2 = t.replace('navController.navigate("settings/ai_integration")', "Unit")
-        t2 = t2.replace('navController.navigate("settings/music_together")', "Unit")
-        if t2 != t:
-            write(p, t2)
-    log("ai/together", "entry points neutralised")
+    # the settings row that opened the AI screen
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/SettingsDataBuilders.kt")
+    t = read(p)
+    t = _drop_enclosing(t, 'key = "ai_integration"', "add(", "ai settings row")
+    write(p, t)
+
+    # the Together row in the account settings list
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/account/sections/AccountPreferenceSections.kt")
+    t = read(p)
+    t = _drop_enclosing(t, "onNavigateMusicTogether", "item {", "together account row")
+    write(p, t)
+
+    # the player menu tile
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/menu/player/PlayerMenuActionGrid.kt")
+    t = read(p)
+    t = _drop_enclosing(t, "R.string.music_together", "add(", "together player tile")
+    write(p, t)
+
+    # the home toolbar action
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/player/host/NavigationToolbarBridge.kt")
+    t = read(p)
+    t2, n = re.subn(r"onMusicTogetherClick =\s*\n?\s*if \(shouldShowHomeShuffleButton\) \{.*?\} else \{\s*null\s*\},",
+                    "onMusicTogetherClick = null,", t, flags=re.S)
+    if n:
+        write(p, t2)
+
+    # the caller still passes a lambda for the removed row
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/account/AccountSettings.kt")
+    t = read(p)
+    t2 = t.replace('onNavigateMusicTogether = { navController.navigate("settings/music_together") }',
+                   "onNavigateMusicTogether = {}")
+    if t2 != t:
+        write(p, t2)
+
+    log("ai/together", "routes and UI entries removed")
 
 
 def strip_foreign_abis(root):
