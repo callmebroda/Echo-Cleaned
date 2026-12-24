@@ -315,14 +315,23 @@ def neutralise_launch_work(root):
     # Automix's and karaoke's model downloads, registered at launch.
     s = _drop_call(s, r"com\.music\.laya\.playback\.ModelDownloads\.install\(",
                    "ModelDownloads.install call", above_comments=True)
-    # Listen Together: prefs, a health probe and a connectivity callback at launch.
-    s = _drop_call(s, r"ListenTogether\.init\(", "ListenTogether.init call", above_comments=True)
     # The party queue stash.
     s = sub_once(s, r"[ \t]*com\.music\.laya\.playback\.PartyPersonalQueueStash\.init\(this\)\n", "",
                  "PartyPersonalQueueStash.init call")
     write(p, s)
     log("launch", "startup no longer runs AiSongs.warmUp, ModelDownloads.install, "
                   "KaraokeStems.install, ListenTogether.init, PartyPersonalQueueStash.init or registerShortcuts")
+
+    # Listen Together's init stays: it sets the host the rest of the object reads,
+    # so dropping the call made every later use throw. Its network work goes instead.
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/listentogether/ListenTogether.kt")
+    if os.path.exists(p):
+        t = read(p)
+        t = sub_once(t, r"\n[ \t]*startHealthMonitor\(\)", "", "ListenTogether.startHealthMonitor")
+        t = sub_once(t, r"\n[ \t]*refreshServerHealth\(showChecking = true\)", "", "ListenTogether.refreshServerHealth")
+        t = sub_once(t, r"\n[ \t]*releaseStaleSlot\(code, saved\)", "", "ListenTogether.releaseStaleSlot")
+        write(p, t)
+        log("launch", "ListenTogether.init no longer probes or releases a slot at launch")
 
     # And the AI blocklist's warm-up is a no-op for any caller that still asks for it.
     p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt")
@@ -943,7 +952,7 @@ def verify(root):
     if os.path.exists(la):
         t = read(la)
         launch = [c for c in ("AiSongs.warmUp()", "ModelDownloads.install(", "KaraokeStems.install(",
-                              "ListenTogether.init(this)", "PartyPersonalQueueStash.init(this)")
+                              "PartyPersonalQueueStash.init(this)")
                   if c in t]
         if re.search(r"(?m)^[ \t]*registerShortcuts\(\)[ \t]*$", t):
             launch.append("registerShortcuts()")
@@ -952,6 +961,12 @@ def verify(root):
     ai = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt")
     if os.path.exists(ai):
         check("AiSongs.warmUp is a no-op", "fun warmUp() {\n    }" in read(ai))
+
+    lt = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/listentogether/ListenTogether.kt")
+    if os.path.exists(lt):
+        t = read(lt)
+        check("ListenTogether.init is inert", "startHealthMonitor()" not in t.split("fun init(")[1][:1200]
+              and "refreshServerHealth(showChecking = true)" not in t.split("fun init(")[1][:1200])
 
     print()
     for c in ok:
