@@ -288,6 +288,51 @@ def strip_ai_stack(root):
             log("ai", f"deleted {rel.split('/')[-1]}")
 
 
+def patch_ai_call_sites(root):
+    """Call sites of the packages strip_ai_stack deletes."""
+    base = "shared/src/commonMain/kotlin/com/music/laya"
+
+    f = os.path.join(root, base, "data/YtMusicRepository.kt")
+    if os.path.exists(f):
+        t = read(f)
+        t = t.replace("import com.music.laya.data.aifilter.AiSongs\n", "")
+        t = t.replace(".map { songs -> AiSongs.keep(songs) { it.videoId } }", "")
+        t = t.replace("return if (waitMs == null) AiSongs.keep(this, videoId = songOf) else AiSongs.keep(this, waitMs, songOf)",
+                      "return this")
+        t = re.sub(r"private suspend fun List<HomeShelf>\.withoutAi\(\): List<HomeShelf> \{.*?\n    \}",
+                   "private suspend fun List<HomeShelf>.withoutAi(): List<HomeShelf> = this", t, flags=re.S)
+        t = re.sub(r"AiSongs\.keep\(InnertubeParser\.parseWatchQueue\(Innertube\.next\(videoId\)\), waitMs = 12_000\) \{ song ->\n\s*song\.videoId\.takeUnless \{ it == videoId \}\n\s*\}",
+                   "InnertubeParser.parseWatchQueue(Innertube.next(videoId))", t)
+        write(f, t)
+
+    f = os.path.join(root, base, "data/settings/AppSettings.kt")
+    if os.path.exists(f):
+        t = read(f)
+        t = t.replace("val hideAiSongs = com.music.laya.data.aifilter.AiSongs.hide",
+                      "val hideAiSongs = MutableStateFlow(false)")
+        write(f, t)
+
+    f = os.path.join(root, base, "playback/ModelDownloads.kt")
+    if os.path.exists(f):
+        t = read(f)
+        t = t.replace("import com.music.laya.playback.smart.AnalysisLog\n", "")
+        t = t.replace("            AnalysisLog.warn(\"Model download failed\", error)\n", "")
+        t = t.replace("                AnalysisLog.warn(\"${model.fileName} from $source failed\", e)\n", "")
+        t = t.replace("            if (pack === karaoke) com.music.laya.playback.karaoke.KaraokeStems.wake()\n", "")
+        write(f, t)
+
+    f = os.path.join(root, base, "playback/Karaoke.kt")
+    if os.path.exists(f):
+        t = read(f)
+        t = re.sub(r"\n\s*com\.music\.laya\.playback\.karaoke\.KaraokeStems\.(retainOnly\(id\)|wake\(\))", "", t)
+        write(f, t)
+
+    f = os.path.join(root, base, "playback/PartySyncLogic.kt")
+    if os.path.exists(f):
+        os.remove(f)
+    log("ai", "call sites patched")
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -717,7 +762,7 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
-               strip_ai_stack, strip_foreign_abis, strip_resources, filter_locales,
+               strip_ai_stack, patch_ai_call_sites, strip_foreign_abis, strip_resources, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
