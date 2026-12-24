@@ -295,6 +295,23 @@ def disable_ai_and_together(root):
     log("ai/together", "routes and UI entries removed")
 
 
+def delete_ai_and_together(root):
+    """Delete the AI, AI content filter and Together packages outright."""
+    removed = []
+    for rel in (
+        "app/src/main/kotlin/re/muwmix/yuma/ai",
+        "app/src/main/kotlin/re/muwmix/yuma/aicontentfilter",
+        "app/src/main/kotlin/re/muwmix/yuma/together",
+        "app/src/main/kotlin/re/muwmix/yuma/playback/together",
+        "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/integrations/AiIntegrationSettings.kt",
+        "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/together",
+    ):
+        if delete_path(root, rel):
+            removed.append(rel.split("/")[-1])
+    if removed:
+        log("delete", f"removed {', '.join(removed)}")
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -704,6 +721,7 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, promote_foss_sourceset, disable_ai_and_together,
+               delete_ai_and_together,
                strip_foreign_abis, strip_resources,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
