@@ -1,10 +1,13 @@
 name: Build APK
 
-# A tag starts a build. Ordinary commits never do.
+# A tag starts a build. A scheduled run looks for a new upstream release first
+# and only builds when there is one. Ordinary commits never start anything.
 on:
   push:
     tags:
       - "v*"
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -30,8 +33,53 @@ env:
   ANDROID_HOME: /usr/local/lib/android/sdk
 
 jobs:
+  check:
+    name: Is there a new upstream release?
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      ref: ${{ steps.c.outputs.ref }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - id: c
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          # A tag push always builds, under its own name.
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A manual run with a ref builds that ref.
+          if [ -n "${{ inputs.upstream_ref }}" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=${{ inputs.upstream_ref }}" >> "$GITHUB_OUTPUT"
+            echo "tag=echo-${{ inputs.upstream_ref }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Scheduled: take the newest upstream release that is an app version.
+          TAG=$(gh api repos/EchoMusicApp/Echo-Music/releases --jq \
+            '[.[] | select(.tag_name | test("^v?[0-9]"))][0].tag_name')
+          if [ -z "$TAG" ]; then echo "no upstream release found"; exit 1; fi
+          VER="${TAG#v}"
+          REL="echo-$VER"
+          if gh release view "$REL" > /dev/null 2>&1; then
+            echo "upstream $TAG already built as $REL"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new upstream release: $TAG"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=$TAG" >> "$GITHUB_OUTPUT"
+            echo "tag=$REL" >> "$GITHUB_OUTPUT"
+          fi
+
   apk:
     name: arm64 APK
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -46,9 +94,6 @@ jobs:
           distribution: temurin
 
       - name: Install SDK packages
-        # The runner image already ships the Android SDK and cmdline-tools, so
-        # there is nothing to download here. `|| true` is deliberate: a renamed
-        # package should not fail the job - the build step decides that.
         run: |
           SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
@@ -70,21 +115,15 @@ jobs:
             gradle-linux-
 
       - name: Python deps for the strip rules
-        # fontTools subsets the bundled fonts, Pillow re-encodes heavy PNGs.
         run: pip install --quiet fonttools pillow
 
       - name: Fetch upstream, strip it, check it
-        # The whole pipeline: clone, apply every rule, verify. If upstream moved
-        # an anchor this fails here with the file and the pattern, before Gradle
-        # ever starts.
+        # Every rule asserts its anchor here, so an upstream change that breaks a
+        # patch fails this step before Gradle ever starts.
         run: |
-          REF=""
-          if [ -n "${{ inputs.upstream_ref }}" ]; then REF="--ref ${{ inputs.upstream_ref }}"; fi
-          python3 tools/echolite/echolite.py all --dest "$UPSTREAM_DIR" $REF
+          python3 tools/echolite/echolite.py all --dest "$UPSTREAM_DIR" --ref "${{ needs.check.outputs.ref }}"
 
       - name: Make a debug keystore
-        # With no keystore.jks in the tree the release build signs with the debug
-        # key, and that config points at ~/.android/debug.keystore.
         run: |
           mkdir -p "$HOME/.android"
           keytool -genkeypair \
@@ -96,7 +135,6 @@ jobs:
         run: |
           cd "$UPSTREAM_DIR"
           chmod +x gradlew
-          # A tag-triggered run has no inputs, so default to release.
           ./gradlew :app:${{ inputs.build_type || 'assembleRelease' }} --no-daemon --stacktrace
 
       - name: Show what came out
@@ -113,20 +151,19 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-
       - name: Publish to Releases
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          if [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}"; else TAG="echo-latest"; fi
+          TAG="${{ needs.check.outputs.tag }}"
           APK=$(find "$UPSTREAM_DIR/app/build/outputs/apk" -name "*.apk" | head -1)
           OUT="echo-cleaned-${TAG}-arm64.apk"
           cp "$APK" "$OUT"
           gh release view "$TAG" > /dev/null 2>&1 || \
             gh release create "$TAG" --title "Echo Cleaned ${TAG}" \
-              --notes "Built automatically from upstream."
+              --notes "Built from upstream ${{ needs.check.outputs.ref }}."
           gh release upload "$TAG" "$OUT" --clobber
 
       - name: Upload the strip report
