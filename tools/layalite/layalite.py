@@ -251,6 +251,237 @@ def strip_update_check(root):
     log("updates", "GitHub release check neutralised (no outbound request)")
 
 
+def _drop_call(s, pattern, what, above_comments=False):
+    """Remove one call statement, balanced to its closing paren, with its line.
+
+    The pattern must end at the call's opening paren.
+    """
+    m = re.search(pattern, s)
+    if not m:
+        raise RuleError(f"anchor not found ({what}): /{pattern}/")
+    if s[m.end() - 1] != "(":
+        raise RuleError(f"{what}: pattern must end at the call's (")
+    depth, j = 0, m.end() - 1
+    while j < len(s):
+        c = s[j]
+        if c in "\"'":
+            j = _skip_literal(s, j)
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    else:
+        raise RuleError(f"{what}: unbalanced parens")
+    end = j + 1
+    if end < len(s) and s[end] == "\n":
+        end += 1
+    start = s.rfind("\n", 0, m.start()) + 1
+    if s[start:m.start()].strip() != "":
+        start = m.start()
+    elif above_comments:
+        parts = s[:start].split("\n")
+        k = len(parts) - 2
+        keep = k
+        while keep >= 0 and parts[keep].lstrip().startswith("//"):
+            keep -= 1
+        if keep < k:
+            start = 0 if keep < 0 else len("\n".join(parts[:keep + 1])) + 1
+    return s[:start] + s[end:]
+
+
+def neutralise_launch_work(root):
+    """Stop the work that ran on the main thread at every cold start.
+
+    Nothing is deleted: the AI filter, the model downloads, Listen Together, the
+    party queue and karaoke's stems all stay in the tree and in the build. Only
+    the calls that started them while the first screen was coming up go, so
+    launch does no network or disk work.
+    """
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+
+    # The AI blocklist: a network fetch and parse of it on every cold start.
+    s = sub_once(s, r"[ \t]*com\.music\.laya\.data\.aifilter\.AiSongs\.warmUp\(\)\n", "",
+                 "AiSongs.warmUp call")
+    # Karaoke's stem cache: a cache directory wiped at launch.
+    s = _drop_call(s, r"com\.music\.laya\.playback\.karaoke\.KaraokeStems\.install\(",
+                   "KaraokeStems.install call", above_comments=True)
+    # The launcher shortcuts are rewritten on every launch.
+    s = sub_once(s, r"(?m)^[ \t]*registerShortcuts\(\)\n", "", "registerShortcuts call")
+    # Automix's and karaoke's model downloads, registered at launch.
+    s = _drop_call(s, r"com\.music\.laya\.playback\.ModelDownloads\.install\(",
+                   "ModelDownloads.install call", above_comments=True)
+    # Listen Together: prefs, a health probe and a connectivity callback at launch.
+    s = _drop_call(s, r"ListenTogether\.init\(", "ListenTogether.init call", above_comments=True)
+    # The party queue stash.
+    s = sub_once(s, r"[ \t]*com\.music\.laya\.playback\.PartyPersonalQueueStash\.init\(this\)\n", "",
+                 "PartyPersonalQueueStash.init call")
+    write(p, s)
+    log("launch", "startup no longer runs AiSongs.warmUp, ModelDownloads.install, "
+                  "KaraokeStems.install, ListenTogether.init, PartyPersonalQueueStash.init or registerShortcuts")
+
+    # And the AI blocklist's warm-up is a no-op for any caller that still asks for it.
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt")
+    if os.path.exists(p):
+        s = read(p)
+        s = sub_once(s, r"fun warmUp\(\) \{\n[ \t]*scope\.launch \{ runCatching \{ load\(\) \} \}\n[ \t]*\}",
+                     "fun warmUp() {\n    }", "AiSongs.warmUp body")
+        write(p, s)
+        log("launch", "AiSongs.warmUp() is a no-op")
+
+
+ONNX_BEAT_STUB = '''package com.music.laya.playback.smart
+
+/**
+ * Placeholder for the Beat This! model: this build ships no ONNX Runtime, so
+ * nothing is inferred. [infer] answers null, which is the answer [BeatTracker]
+ * already handles for a model that has not been downloaded — the analysis
+ * simply finds no grid and the planner falls back to its own evidence.
+ */
+internal actual class BeatModel actual constructor(
+    private val modelPath: () -> String,
+    private val inferenceThreads: () -> Int,
+) {
+    actual fun infer(pcm: FloatArray): BeatLogits? = null
+
+    actual fun release() = Unit
+}
+'''
+
+ONNX_VOCAL_STUB = '''package com.music.laya.playback.smart
+
+/**
+ * Placeholder for the open-unmix front end: this build ships no ONNX Runtime,
+ * so no spectrogram is computed. [available] is false and [compute] returns
+ * null, which every caller already reads as "no mask available".
+ */
+object VocalSpectrogram {
+    val available: Boolean get() = false
+    val bins: Int get() = 2049
+    val sampleRate: Double get() = 44_100.0
+    val hop: Int get() = 1024
+    val fftSize: Int get() = 4096
+    val frameRate: Double get() = sampleRate / hop
+
+    fun compute(left: FloatArray, right: FloatArray, rate: Double = sampleRate): Spectrogram? = null
+
+    data class Spectrogram(val values: FloatArray, val frames: Int, val bins: Int) {
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is Spectrogram && frames == other.frames &&
+                bins == other.bins && values.contentEquals(other.values))
+
+        override fun hashCode(): Int = 31 * (31 * values.contentHashCode() + frames) + bins
+    }
+
+    const val CHANNELS = 2
+}
+
+/**
+ * Placeholder for the vocal tracker: this build ships no ONNX Runtime, so
+ * [track] measures nothing and answers null. The transition policy treats an
+ * unmeasured instant as neutral, exactly as it does without a model.
+ */
+class VocalTracker(
+    private val modelPath: () -> String,
+    private val inferenceThreads: () -> Int,
+) {
+    fun track(left: FloatArray, right: FloatArray, rate: Double): FloatArray? = null
+
+    fun release() = Unit
+
+    companion object {
+        /** The weights this tracker needs, named once for every build that ships them. */
+        const val MODEL_ASSET = "vocals_umxhq_int8.onnx"
+        /** The model's fixed input width, ~22.8 s, chosen upstream to cover a transition overlap. */
+        const val FIXED_FRAMES = 960
+    }
+}
+'''
+
+ONNX_MDX_STUB = '''package com.music.laya.playback.karaoke
+
+import java.io.Closeable
+
+/**
+ * Placeholder for the MDX-Net separator: this build ships no ONNX Runtime, so
+ * no inference runs. [separate] leaves the vocal silent, which a caller reads
+ * as a chunk with nothing separated out of it — the mix is left as it is
+ * rather than being broken up.
+ */
+actual class MdxSeparator actual constructor(
+    modelPath: String,
+    threads: Int,
+    actual val model: MdxModel,
+) : ChunkSeparator, Closeable {
+
+    /** Thrown out of [separate] when [abort] cut it short. */
+    actual class Aborted actual constructor() : Exception()
+
+    /** Cuts the inference under way short, from any thread; [separate] then throws [Aborted]. */
+    actual fun abort() = Unit
+
+    override fun separate(
+        left: FloatArray,
+        right: FloatArray,
+        vocalLeft: FloatArray,
+        vocalRight: FloatArray,
+    ) {
+        vocalLeft.fill(0f)
+        vocalRight.fill(0f)
+    }
+
+    actual override fun close() = Unit
+
+    actual companion object {
+        actual const val SAMPLE_RATE = 44_100
+        actual const val HOP = 1_024
+        actual const val DIM_T = 256
+        actual const val CHUNK = HOP * (DIM_T - 1)
+    }
+}
+'''
+
+
+def strip_onnx_runtime(root):
+    """Drop the ONNX Runtime dependency and stub the three files that called it.
+
+    Automix and karaoke keep their packages, their callers and their call sites;
+    what goes is the ~27 MB native runtime. The stubs answer "no model" — null
+    logits, no mask, a silent vocal — which is the answer each caller already
+    handles for a model that has not been downloaded.
+    """
+    for mod in ("app", "shared", "desktopApp"):
+        f = os.path.join(root, mod, "build.gradle.kts")
+        if not os.path.exists(f):
+            continue
+        t = read(f)
+        t2 = re.sub(r"\n[ \t]*[A-Za-z]+\(" + r'"com\.microsoft\.onnxruntime[^\n]*', "", t)
+        t2 = re.sub(r"\n[ \t]*val onnxRuntimeVersion = [^\n]*", "", t2)
+        if t2 != t:
+            write(f, t2)
+            log("onnx", f"dropped the onnxruntime dependency from :{mod}")
+
+    base = "shared/src/jvmSharedMain/kotlin/com/music/laya/playback"
+    for rel, body in (
+        (f"{base}/smart/BeatModel.kt", ONNX_BEAT_STUB),
+        (f"{base}/smart/VocalTracker.kt", ONNX_VOCAL_STUB),
+        (f"{base}/karaoke/MdxSeparator.kt", ONNX_MDX_STUB),
+    ):
+        f = os.path.join(root, rel)
+        if not os.path.exists(f):
+            raise RuleError(f"onnx stub: {rel} is missing")
+        write(f, body)
+        log("onnx", f"stubbed {rel.split('/')[-1]} (no ai.onnxruntime)")
+
+    # The desktop test opened the beat model with ONNX Runtime directly.
+    if delete_path(root, "desktopApp/src/test/kotlin/com/music/laya/desktop/DesktopBeatModelTest.kt"):
+        log("onnx", "deleted DesktopBeatModelTest.kt")
+
+
 def strip_ai_stack(root):
     """Drop ONNX and the two features that need it, plus the AI filter."""
     # the dependency, in every module that declares it
@@ -279,171 +510,11 @@ def strip_ai_stack(root):
         "app/src/main/java/com/music/laya/wear",
         "shared/src/commonMain/kotlin/com/music/laya/playback/smart",
         "shared/src/commonMain/kotlin/com/music/laya/playback/karaoke",
-        "shared/src/jvmSharedMain/kotlin/com/music/laya/playback/smart",
-        "shared/src/jvmSharedMain/kotlin/com/music/laya/playback/karaoke",
         "shared/src/commonMain/kotlin/com/music/laya/data/aifilter",
         "shared/src/commonMain/kotlin/com/music/laya/data/listentogether",
     ):
         if delete_path(root, rel):
             log("ai", f"deleted {rel.split('/')[-1]}")
-
-
-def patch_ai_call_sites(root):
-    """Call sites of the packages strip_ai_stack deletes."""
-    base = "shared/src/commonMain/kotlin/com/music/laya"
-
-    f = os.path.join(root, base, "data/YtMusicRepository.kt")
-    if os.path.exists(f):
-        t = read(f)
-        t = t.replace("import com.music.laya.data.aifilter.AiSongs\n", "")
-        t = t.replace(".map { songs -> AiSongs.keep(songs) { it.videoId } }", "")
-        t = t.replace("return if (waitMs == null) AiSongs.keep(this, videoId = songOf) else AiSongs.keep(this, waitMs, songOf)",
-                      "return this")
-        t = re.sub(r"private suspend fun List<HomeShelf>\.withoutAi\(\): List<HomeShelf> \{.*?\n    \}",
-                   "private suspend fun List<HomeShelf>.withoutAi(): List<HomeShelf> = this", t, flags=re.S)
-        t = re.sub(r"AiSongs\.keep\(InnertubeParser\.parseWatchQueue\(Innertube\.next\(videoId\)\), waitMs = 12_000\) \{ song ->\n\s*song\.videoId\.takeUnless \{ it == videoId \}\n\s*\}",
-                   "InnertubeParser.parseWatchQueue(Innertube.next(videoId))", t)
-        write(f, t)
-
-    f = os.path.join(root, base, "data/settings/AppSettings.kt")
-    if os.path.exists(f):
-        t = read(f)
-        t = t.replace("val hideAiSongs = com.music.laya.data.aifilter.AiSongs.hide",
-                      "val hideAiSongs = MutableStateFlow(false)")
-        write(f, t)
-
-    f = os.path.join(root, base, "playback/ModelDownloads.kt")
-    if os.path.exists(f):
-        t = read(f)
-        t = t.replace("import com.music.laya.playback.smart.AnalysisLog\n", "")
-        t = t.replace("            AnalysisLog.warn(\"Model download failed\", error)\n", "")
-        t = t.replace("                AnalysisLog.warn(\"${model.fileName} from $source failed\", e)\n", "")
-        t = t.replace("            if (pack === karaoke) com.music.laya.playback.karaoke.KaraokeStems.wake()\n", "")
-        write(f, t)
-
-    f = os.path.join(root, base, "playback/Karaoke.kt")
-    if os.path.exists(f):
-        t = read(f)
-        t = re.sub(r"\n\s*com\.music\.laya\.playback\.karaoke\.KaraokeStems\.(retainOnly\(id\)|wake\(\))", "", t)
-        write(f, t)
-
-    f = os.path.join(root, base, "playback/PartySyncLogic.kt")
-    if os.path.exists(f):
-        os.remove(f)
-    log("ai", "call sites patched")
-
-
-def patch_ai_ui(root):
-    """The Listen Together screens and the "AI" badges that read the deleted packages."""
-    ui = "sharedUi/src/commonMain/kotlin/com/music/laya/ui"
-
-    for rel in (
-        f"{ui}/screens/ListenTogetherScreen.kt",
-        f"{ui}/screens/ListenTogetherSheets.kt",
-        f"{ui}/player/ListenTogetherMembersSheet.kt",
-    ):
-        if delete_path(root, rel):
-            log("ai", f"deleted {rel.split('/')[-1]}")
-
-    def patch(rel, fn):
-        f = os.path.join(root, rel)
-        if not os.path.exists(f):
-            raise RuleError(f"missing {rel}")
-        t = read(f)
-        t2 = fn(t)
-        if t2 == t:
-            raise RuleError(f"no change in {rel}")
-        write(f, t2)
-        log("ai", f"patched {rel.split('/')[-1]}")
-
-    # The "AI" mark on a title is drawn from AiSongs; the filter behind it is gone.
-    def song_text(t):
-        t = sub_once(t, r"import com\.music\.laya\.data\.aifilter\.AiSongs\n", "",
-                     "SongText: AiSongs import")
-        t = sub_once(t, r"[ \t]*val aiFlagged by AiSongs\.flagged\.collectAsState\(\)\n"
-                        r"[ \t]*if \(song\.videoId in aiFlagged\) \{\n"
-                        r"[^\n]*\n"
-                        r"[ \t]*AiBadge\(color\)\n"
-                        r"[ \t]*\}\n", "", "SongText: AI badge in ExplicitSongTitle")
-        t = sub_once(t, r"[ \t]*LaunchedEffect\(song\.videoId\) \{ AiSongs\.request\(listOf\(song\.videoId\)\) \}\n", "",
-                     "SongText: AI lookup")
-        t = sub_once(t, r"[ \t]*val aiFlagged by AiSongs\.flagged\.collectAsState\(\)\n"
-                        r"[ \t]*val ai = song\.videoId in aiFlagged\n",
-                     "    val ai = false\n", "SongText: titleBadges flag")
-        return t
-
-    patch(f"{ui}/components/SongText.kt", song_text)
-
-    # Preview drops the AI-generated songs before showing them; with no filter, it keeps them all.
-    def preview(t):
-        t = sub_once(t, r"import com\.music\.laya\.data\.aifilter\.AiSongs\n", "",
-                     "PreviewScreen: AiSongs import")
-        t = sub_once(t, r"internal suspend fun withoutAi\(songs: List<Song>\): List<Song> \{\n"
-                        r".*?\n\}\n",
-                     "internal suspend fun withoutAi(songs: List<Song>): List<Song> = songs\n",
-                     "PreviewScreen: withoutAi", flags=re.S)
-        t = sub_once(t, r"[ \t]*// Flagged after it joined the feed: passed over, never previewed\.\n"
-                        r"[ \t]*if \(AiSongs\.isAi\(item\.song\.videoId\)\) \{\n"
-                        r"[^\n]*\n"
-                        r"[ \t]*return@LaunchedEffect\n"
-                        r"[ \t]*\}\n", "", "PreviewScreen: AI skip")
-        return t
-
-    patch(f"{ui}/screens/PreviewScreen.kt", preview)
-
-    def player_queue(t):
-        t = sub_once(t, r"import com\.music\.laya\.data\.aifilter\.AiSongs\n", "",
-                     "PlayerQueue: AiSongs import")
-        t = sub_once(t, r"[ \t]*// The rows' \"AI\" badges: each song is looked up once, remembered after that\.\n"
-                        r"[ \t]*LaunchedEffect\(queue\) \{ AiSongs\.request\(queue\.map \{ it\.videoId \}\) \}\n",
-                     "", "PlayerQueue: AI lookup")
-        return t
-
-    patch(f"{ui}/player/PlayerQueue.kt", player_queue)
-
-    def home_screen(t):
-        return sub_once(t, r"previewSongs\(state\.data\)\.filterNot \{ com\.music\.laya\.data\.aifilter\.AiSongs\.isAi\(it\.videoId\) \}",
-                        "previewSongs(state.data)", "HomeScreen: AI filter")
-
-    patch(f"{ui}/screens/HomeScreen.kt", home_screen)
-
-    # PartyUi carried the party's members; there is no party to describe any more.
-    def player_host(t):
-        t = sub_once(t, r"import com\.music\.laya\.data\.listentogether\.PartyMember\n", "",
-                     "PlayerHost: PartyMember import")
-        t = sub_once(t, r"[ \t]*val members: List<PartyMember> = emptyList\(\),\n"
-                        r"[ \t]*val you: PartyMember\? = null,\n", "", "PlayerHost: PartyUi members")
-        return t
-
-    patch(f"{ui}/player/PlayerHost.kt", player_host)
-
-    def player_controls(t):
-        t = sub_once(t, r"import com\.music\.laya\.data\.listentogether\.PartyMember\n", "",
-                     "PlayerControls: PartyMember import")
-        t = sub_once(t, r"private fun PartyUi\.badge\(\): PartyBadge = PartyBadge\(\n(?:[^\n]*\n)*?\)\n",
-                     "private fun PartyUi.badge(): PartyBadge = PartyBadge(\n"
-                     "    inParty = inParty,\n"
-                     "    members = 0,\n"
-                     "    hostFirstName = null,\n"
-                     ")\n", "PlayerControls: party badge")
-        return t
-
-    patch(f"{ui}/player/PlayerControls.kt", player_controls)
-
-    # The members sheet is gone: the party pill and caption lead to Listen Together itself.
-    def now_playing(t):
-        t = sub_once(t, r"[ \t]*var showListenTogetherMembers by remember \{ mutableStateOf\(false\) \}\n", "",
-                     "NowPlayingScreen: members state")
-        t = sub_once(t, r"[ \t]*val openListenTogetherMembers: \(\) -> Unit = \{ showListenTogetherMembers = true \}\n",
-                     "    val openListenTogetherMembers: () -> Unit = onListenTogether\n",
-                     "NowPlayingScreen: members opener")
-        t = sub_once(t, r"[ \t]*PlayerBackHandler\(enabled = showListenTogetherMembers\) \{ showListenTogetherMembers = false \}\n\n",
-                     "", "NowPlayingScreen: members back handler")
-        t = drop_block(t, r"if \(showListenTogetherMembers\) \{",
-                       "NowPlayingScreen: members sheet")
-        return t
-
-    patch(f"{ui}/player/NowPlayingScreen.kt", now_playing)
 
 
 def strip_foreign_abis(root):
@@ -849,6 +920,39 @@ def verify(root):
     if os.path.exists(ss):
         check("dolby switch always shown", "val dolbyAtmosSupported = true" in read(ss))
 
+    onnx_deps = [mod for mod in ("app", "shared", "desktopApp")
+                 if os.path.exists(os.path.join(root, mod, "build.gradle.kts"))
+                 and "com.microsoft.onnxruntime" in read(os.path.join(root, mod, "build.gradle.kts"))]
+    check("no onnxruntime dependency", not onnx_deps, str(onnx_deps))
+
+    onnx_imports = []
+    for sub in ("app/src", "shared/src", "sharedUi/src", "desktopApp/src"):
+        for b, _, fs in os.walk(os.path.join(root, sub)):
+            for f in fs:
+                if f.endswith(".kt") and b"ai.onnxruntime" in open(os.path.join(b, f), "rb").read():
+                    onnx_imports.append(f)
+    check("nothing imports ai.onnxruntime", not onnx_imports, str(onnx_imports[:4]))
+
+    for rel in ("shared/src/jvmSharedMain/kotlin/com/music/laya/playback/smart/BeatModel.kt",
+                "shared/src/jvmSharedMain/kotlin/com/music/laya/playback/smart/VocalTracker.kt",
+                "shared/src/jvmSharedMain/kotlin/com/music/laya/playback/karaoke/MdxSeparator.kt"):
+        f = os.path.join(root, rel)
+        check(f"{os.path.basename(rel)} stubbed", os.path.exists(f) and "ai.onnxruntime" not in read(f))
+
+    la = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    if os.path.exists(la):
+        t = read(la)
+        launch = [c for c in ("AiSongs.warmUp()", "ModelDownloads.install(", "KaraokeStems.install(",
+                              "ListenTogether.init(this)", "PartyPersonalQueueStash.init(this)")
+                  if c in t]
+        if re.search(r"(?m)^[ \t]*registerShortcuts\(\)[ \t]*$", t):
+            launch.append("registerShortcuts()")
+        check("no network or model work at launch", not launch, str(launch))
+
+    ai = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt")
+    if os.path.exists(ai):
+        check("AiSongs.warmUp is a no-op", "fun warmUp() {\n    }" in read(ai))
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -875,7 +979,8 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
-               strip_ai_stack, patch_ai_call_sites, patch_ai_ui, strip_foreign_abis, strip_resources, filter_locales,
+               neutralise_launch_work, strip_onnx_runtime,
+               strip_foreign_abis, strip_resources, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
