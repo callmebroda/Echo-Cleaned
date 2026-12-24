@@ -231,6 +231,29 @@ def strip_update_check(root):
     log("updates", "GitHub release check neutralised (no outbound request)")
 
 
+def strip_ai_stack(root):
+    """Drop ONNX and the two features that need it, plus the AI filter."""
+    # the dependency, in every module that declares it
+    for mod in ("app", "shared", "desktopApp"):
+        f = os.path.join(root, mod, "build.gradle.kts")
+        if not os.path.exists(f):
+            continue
+        t = read(f)
+        t2 = re.sub(r'\n *[a-z]*[Ii]mplementation\("com\.microsoft\.onnxruntime[^\n]*', "", t)
+        if t2 != t:
+            write(f, t2)
+            log("ai", f"dropped onnxruntime from :{mod}")
+
+    for rel in (
+        "shared/src/commonMain/kotlin/com/music/laya/playback/smart",
+        "shared/src/commonMain/kotlin/com/music/laya/playback/karaoke",
+        "shared/src/commonMain/kotlin/com/music/laya/data/aifilter",
+        "shared/src/commonMain/kotlin/com/music/laya/data/listentogether",
+    ):
+        if delete_path(root, rel):
+            log("ai", f"deleted {rel.split('/')[-1]}")
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -383,11 +406,14 @@ def optimise_images(root):
 
 WORKFLOW = '''name: Build Laya APK
 
-# Manual, or a laya-v* tag. Ordinary commits never build.
+# A laya-v* tag starts a build. A scheduled run looks for a new upstream release
+# first and only builds when there is one. Ordinary commits never start anything.
 on:
   push:
     tags:
       - "laya-v*"
+  schedule:
+    - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -396,7 +422,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   UPSTREAM_DIR: ${{ github.workspace }}/upstream
@@ -404,8 +430,57 @@ env:
   ANDROID_HOME: /usr/local/lib/android/sdk
 
 jobs:
+  check:
+    name: Is there a new upstream release?
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      ref: ${{ steps.c.outputs.ref }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - id: c
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          if [ "${{ github.event_name }}" = "push" ]; then
+            # our own tag names the release; the source comes from upstream's main
+            if gh release view "${{ github.ref_name }}" > /dev/null 2>&1; then
+              echo "already published: ${{ github.ref_name }}"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "${{ inputs.upstream_ref }}" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=${{ inputs.upstream_ref }}" >> "$GITHUB_OUTPUT"
+            echo "tag=laya-${{ inputs.upstream_ref }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Newest upstream release that is an app version (skips tags like models-v1).
+          TAG=$(gh api repos/impin2rex/Laya/releases --jq \\
+            '[.[] | select(.tag_name | test("^v?[0-9]"))][0].tag_name')
+          if [ -z "$TAG" ]; then echo "no upstream release found"; exit 1; fi
+          VER="${TAG#v}"
+          REL="laya-v$VER"
+          if gh release view "$REL" > /dev/null 2>&1; then
+            echo "upstream $TAG already built as $REL"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new upstream release: $TAG"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=$TAG" >> "$GITHUB_OUTPUT"
+            echo "tag=$REL" >> "$GITHUB_OUTPUT"
+          fi
+
   apk:
     name: arm64 APK
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -420,8 +495,7 @@ jobs:
           distribution: temurin
 
       - name: Install SDK, NDK and CMake
-        # Laya compiles C++ through externalNativeBuild, so the NDK is required
-        # here where the Echo pipeline never needed it.
+        # Laya compiles C++ through externalNativeBuild, so the NDK is required.
         run: |
           SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
@@ -444,9 +518,7 @@ jobs:
 
       - name: Fetch upstream, strip it, check it
         run: |
-          REF=""
-          if [ -n "${{ inputs.upstream_ref }}" ]; then REF="--ref ${{ inputs.upstream_ref }}"; fi
-          python3 tools/layalite/layalite.py all --dest "$UPSTREAM_DIR" $REF
+          python3 tools/layalite/layalite.py all --dest "$UPSTREAM_DIR" --ref "${{ needs.check.outputs.ref }}"
 
       - name: Make a debug keystore
         run: |
@@ -475,6 +547,21 @@ jobs:
           path: ${{ env.UPSTREAM_DIR }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Publish to Releases
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="${{ needs.check.outputs.tag }}"
+          APK=$(find "$UPSTREAM_DIR/app/build/outputs/apk" -name "*.apk" | head -1)
+          OUT="laya-cleaned-${TAG}-arm64.apk"
+          cp "$APK" "$OUT"
+          gh release view "$TAG" > /dev/null 2>&1 || \\
+            gh release create "$TAG" --title "Laya Cleaned ${TAG}" \\
+              --notes "Built from upstream ${{ needs.check.outputs.ref }}."
+          gh release upload "$TAG" "$OUT" --clobber
 
       - name: Upload the strip report
         if: always()
@@ -591,7 +678,7 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
-               strip_foreign_abis, strip_resources,
+               strip_ai_stack, strip_foreign_abis, strip_resources,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
