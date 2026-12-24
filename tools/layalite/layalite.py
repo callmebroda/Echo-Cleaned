@@ -279,6 +279,8 @@ def strip_ai_stack(root):
         "app/src/main/java/com/music/laya/wear",
         "shared/src/commonMain/kotlin/com/music/laya/playback/smart",
         "shared/src/commonMain/kotlin/com/music/laya/playback/karaoke",
+        "shared/src/jvmSharedMain/kotlin/com/music/laya/playback/smart",
+        "shared/src/jvmSharedMain/kotlin/com/music/laya/playback/karaoke",
         "shared/src/commonMain/kotlin/com/music/laya/data/aifilter",
         "shared/src/commonMain/kotlin/com/music/laya/data/listentogether",
     ):
@@ -715,7 +717,7 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
-               strip_foreign_abis, strip_resources, filter_locales,
+               strip_ai_stack, strip_foreign_abis, strip_resources, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
