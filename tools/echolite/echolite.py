@@ -159,6 +159,26 @@ def delete_path(root, rel):
 # rule groups
 # --------------------------------------------------------------------------
 
+
+def filter_locales(root):
+    """Keep only English in resources.arsc.
+
+    Deleting values-* folders only removes our own strings; the merged
+    resource table still carries every language from the libraries. The AGP
+    locale filter strips those too.
+    """
+    p = os.path.join(root, "app/build.gradle.kts")
+    s = read(p)
+    if "localeFilters" in s:
+        return
+    s2 = re.sub(r"(\n *compileSdk = \d+\n)",
+                r"\1    androidResources { localeFilters += listOf(\"en\") }\n", s, count=1)
+    if s2 == s:
+        raise RuleError("compileSdk anchor not found for locale filter")
+    write(p, s2)
+    log("res", "locale filter: en only in resources.arsc")
+
+
 def strip_gradle_app(root):
     """Single flavor, arm64 only, no Firebase/GMS/Cast/ONNX/JP-CN tokenizers."""
     p = os.path.join(root, "app/build.gradle.kts")
@@ -1098,11 +1118,14 @@ def prune_unreferenced_icons(root):
 
 WORKFLOW = '''name: Build APK
 
-# A tag starts a build. Ordinary commits never do.
+# A tag starts a build. A scheduled run looks for a new upstream release first
+# and only builds when there is one. Ordinary commits never start anything.
 on:
   push:
     tags:
-      - "v*"
+      - "echo-v*"
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -1119,7 +1142,7 @@ on:
           - assembleDebug
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   # Must stay inside the workspace: upload-artifact rejects paths with "..".
@@ -1128,8 +1151,59 @@ env:
   ANDROID_HOME: /usr/local/lib/android/sdk
 
 jobs:
+  check:
+    name: Is there a new upstream release?
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      ref: ${{ steps.c.outputs.ref }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - id: c
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          # A tag push always builds, under its own name.
+          if [ "${{ github.event_name }}" = "push" ]; then
+            # our own tag names the release; the source comes from upstream's main
+            if gh release view "${{ github.ref_name }}" > /dev/null 2>&1; then
+              echo "already published: ${{ github.ref_name }}"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A manual run with a ref builds that ref.
+          if [ -n "${{ inputs.upstream_ref }}" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=${{ inputs.upstream_ref }}" >> "$GITHUB_OUTPUT"
+            echo "tag=echo-${{ inputs.upstream_ref }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Scheduled: take the newest upstream release that is an app version.
+          TAG=$(gh api repos/EchoMusicApp/Echo-Music/releases --jq \\
+            '[.[] | select(.tag_name | test("^v?[0-9]"))][0].tag_name')
+          if [ -z "$TAG" ]; then echo "no upstream release found"; exit 1; fi
+          VER="${TAG#v}"
+          REL="echo-v$VER"
+          if gh release view "$REL" > /dev/null 2>&1; then
+            echo "upstream $TAG already built as $REL"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new upstream release: $TAG"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=$TAG" >> "$GITHUB_OUTPUT"
+            echo "tag=$REL" >> "$GITHUB_OUTPUT"
+          fi
+
   apk:
     name: arm64 APK
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -1144,9 +1218,6 @@ jobs:
           distribution: temurin
 
       - name: Install SDK packages
-        # The runner image already ships the Android SDK and cmdline-tools, so
-        # there is nothing to download here. `|| true` is deliberate: a renamed
-        # package should not fail the job - the build step decides that.
         run: |
           SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
@@ -1168,21 +1239,15 @@ jobs:
             gradle-linux-
 
       - name: Python deps for the strip rules
-        # fontTools subsets the bundled fonts, Pillow re-encodes heavy PNGs.
         run: pip install --quiet fonttools pillow
 
       - name: Fetch upstream, strip it, check it
-        # The whole pipeline: clone, apply every rule, verify. If upstream moved
-        # an anchor this fails here with the file and the pattern, before Gradle
-        # ever starts.
+        # Every rule asserts its anchor here, so an upstream change that breaks a
+        # patch fails this step before Gradle ever starts.
         run: |
-          REF=""
-          if [ -n "${{ inputs.upstream_ref }}" ]; then REF="--ref ${{ inputs.upstream_ref }}"; fi
-          python3 tools/echolite/echolite.py all --dest "$UPSTREAM_DIR" $REF
+          python3 tools/echolite/echolite.py all --dest "$UPSTREAM_DIR" --ref "${{ needs.check.outputs.ref }}"
 
       - name: Make a debug keystore
-        # With no keystore.jks in the tree the release build signs with the debug
-        # key, and that config points at ~/.android/debug.keystore.
         run: |
           mkdir -p "$HOME/.android"
           keytool -genkeypair \\
@@ -1194,7 +1259,6 @@ jobs:
         run: |
           cd "$UPSTREAM_DIR"
           chmod +x gradlew
-          # A tag-triggered run has no inputs, so default to release.
           ./gradlew :app:${{ inputs.build_type || 'assembleRelease' }} --no-daemon --stacktrace
 
       - name: Show what came out
@@ -1210,6 +1274,21 @@ jobs:
           path: ${{ env.UPSTREAM_DIR }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Publish to Releases
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="${{ needs.check.outputs.tag }}"
+          APK=$(find "$UPSTREAM_DIR/app/build/outputs/apk" -name "*.apk" | head -1)
+          OUT="echo-cleaned-${TAG}-arm64.apk"
+          cp "$APK" "$OUT"
+          gh release view "$TAG" > /dev/null 2>&1 || \\
+            gh release create "$TAG" --title "Echo Cleaned ${TAG}" \\
+              --notes "Built from upstream ${{ needs.check.outputs.ref }}."
+          gh release upload "$TAG" "$OUT" --clobber
 
       - name: Upload the strip report
         if: always()
@@ -1784,7 +1863,7 @@ def fetch(dest, ref):
 def strip(root):
     for fn in (strip_gradle_app, strip_module_flavours, set_application_id,
                promote_foss_sourceset,
-               strip_foreign_abis, strip_resources,
+               strip_foreign_abis, strip_resources, filter_locales,
                strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
                strip_settings_rows, strip_listen_together, strip_onnx, strip_update_check, strip_cjk_romanizer,
                strip_ai_artwork,

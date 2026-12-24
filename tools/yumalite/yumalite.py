@@ -140,6 +140,26 @@ def strip_settings(root):
         log("modules", f"removed from the build: {', '.join(dropped)}")
 
 
+
+def filter_locales(root):
+    """Keep only English in resources.arsc.
+
+    Deleting values-* folders only removes our own strings; the merged
+    resource table still carries every language from the libraries. The AGP
+    locale filter strips those too.
+    """
+    p = os.path.join(root, "app/build.gradle.kts")
+    s = read(p)
+    if "localeFilters" in s:
+        return
+    s2 = re.sub(r"(\n *compileSdk = \d+\n)",
+                r"\1    androidResources { localeFilters += listOf(\"en\") }\n", s, count=1)
+    if s2 == s:
+        raise RuleError("compileSdk anchor not found for locale filter")
+    write(p, s2)
+    log("res", "locale filter: en only in resources.arsc")
+
+
 def strip_app_gradle(root):
     p = os.path.join(root, "app/build.gradle.kts")
     s = read(p)
@@ -788,7 +808,7 @@ def fetch(dest, ref):
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, promote_foss_sourceset, disable_ai_and_together,
                delete_ai_and_together, patch_ai_call_sites,
-               strip_foreign_abis, strip_resources,
+               strip_foreign_abis, strip_resources, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
