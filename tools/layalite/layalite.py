@@ -333,6 +333,119 @@ def patch_ai_call_sites(root):
     log("ai", "call sites patched")
 
 
+def patch_ai_ui(root):
+    """The Listen Together screens and the "AI" badges that read the deleted packages."""
+    ui = "sharedUi/src/commonMain/kotlin/com/music/laya/ui"
+
+    for rel in (
+        f"{ui}/screens/ListenTogetherScreen.kt",
+        f"{ui}/screens/ListenTogetherSheets.kt",
+        f"{ui}/player/ListenTogetherMembersSheet.kt",
+    ):
+        if delete_path(root, rel):
+            log("ai", f"deleted {rel.split('/')[-1]}")
+
+    def patch(rel, fn):
+        f = os.path.join(root, rel)
+        if not os.path.exists(f):
+            raise RuleError(f"missing {rel}")
+        t = read(f)
+        t2 = fn(t)
+        if t2 == t:
+            raise RuleError(f"no change in {rel}")
+        write(f, t2)
+        log("ai", f"patched {rel.split('/')[-1]}")
+
+    # The "AI" mark on a title is drawn from AiSongs; the filter behind it is gone.
+    def song_text(t):
+        t = sub_once(t, r"import com\.music\.laya\.data\.aifilter\.AiSongs\n", "",
+                     "SongText: AiSongs import")
+        t = sub_once(t, r"[ \t]*val aiFlagged by AiSongs\.flagged\.collectAsState\(\)\n"
+                        r"[ \t]*if \(song\.videoId in aiFlagged\) \{\n"
+                        r"[^\n]*\n"
+                        r"[ \t]*AiBadge\(color\)\n"
+                        r"[ \t]*\}\n", "", "SongText: AI badge in ExplicitSongTitle")
+        t = sub_once(t, r"[ \t]*LaunchedEffect\(song\.videoId\) \{ AiSongs\.request\(listOf\(song\.videoId\)\) \}\n", "",
+                     "SongText: AI lookup")
+        t = sub_once(t, r"[ \t]*val aiFlagged by AiSongs\.flagged\.collectAsState\(\)\n"
+                        r"[ \t]*val ai = song\.videoId in aiFlagged\n",
+                     "    val ai = false\n", "SongText: titleBadges flag")
+        return t
+
+    patch(f"{ui}/components/SongText.kt", song_text)
+
+    # Preview drops the AI-generated songs before showing them; with no filter, it keeps them all.
+    def preview(t):
+        t = sub_once(t, r"import com\.music\.laya\.data\.aifilter\.AiSongs\n", "",
+                     "PreviewScreen: AiSongs import")
+        t = sub_once(t, r"internal suspend fun withoutAi\(songs: List<Song>\): List<Song> \{\n"
+                        r".*?\n\}\n",
+                     "internal suspend fun withoutAi(songs: List<Song>): List<Song> = songs\n",
+                     "PreviewScreen: withoutAi", flags=re.S)
+        t = sub_once(t, r"[ \t]*// Flagged after it joined the feed: passed over, never previewed\.\n"
+                        r"[ \t]*if \(AiSongs\.isAi\(item\.song\.videoId\)\) \{\n"
+                        r"[^\n]*\n"
+                        r"[ \t]*return@LaunchedEffect\n"
+                        r"[ \t]*\}\n", "", "PreviewScreen: AI skip")
+        return t
+
+    patch(f"{ui}/screens/PreviewScreen.kt", preview)
+
+    def player_queue(t):
+        t = sub_once(t, r"import com\.music\.laya\.data\.aifilter\.AiSongs\n", "",
+                     "PlayerQueue: AiSongs import")
+        t = sub_once(t, r"[ \t]*// The rows' \"AI\" badges: each song is looked up once, remembered after that\.\n"
+                        r"[ \t]*LaunchedEffect\(queue\) \{ AiSongs\.request\(queue\.map \{ it\.videoId \}\) \}\n",
+                     "", "PlayerQueue: AI lookup")
+        return t
+
+    patch(f"{ui}/player/PlayerQueue.kt", player_queue)
+
+    def home_screen(t):
+        return sub_once(t, r"previewSongs\(state\.data\)\.filterNot \{ com\.music\.laya\.data\.aifilter\.AiSongs\.isAi\(it\.videoId\) \}",
+                        "previewSongs(state.data)", "HomeScreen: AI filter")
+
+    patch(f"{ui}/screens/HomeScreen.kt", home_screen)
+
+    # PartyUi carried the party's members; there is no party to describe any more.
+    def player_host(t):
+        t = sub_once(t, r"import com\.music\.laya\.data\.listentogether\.PartyMember\n", "",
+                     "PlayerHost: PartyMember import")
+        t = sub_once(t, r"[ \t]*val members: List<PartyMember> = emptyList\(\),\n"
+                        r"[ \t]*val you: PartyMember\? = null,\n", "", "PlayerHost: PartyUi members")
+        return t
+
+    patch(f"{ui}/player/PlayerHost.kt", player_host)
+
+    def player_controls(t):
+        t = sub_once(t, r"import com\.music\.laya\.data\.listentogether\.PartyMember\n", "",
+                     "PlayerControls: PartyMember import")
+        t = sub_once(t, r"private fun PartyUi\.badge\(\): PartyBadge = PartyBadge\(\n(?:[^\n]*\n)*?\)\n",
+                     "private fun PartyUi.badge(): PartyBadge = PartyBadge(\n"
+                     "    inParty = inParty,\n"
+                     "    members = 0,\n"
+                     "    hostFirstName = null,\n"
+                     ")\n", "PlayerControls: party badge")
+        return t
+
+    patch(f"{ui}/player/PlayerControls.kt", player_controls)
+
+    # The members sheet is gone: the party pill and caption lead to Listen Together itself.
+    def now_playing(t):
+        t = sub_once(t, r"[ \t]*var showListenTogetherMembers by remember \{ mutableStateOf\(false\) \}\n", "",
+                     "NowPlayingScreen: members state")
+        t = sub_once(t, r"[ \t]*val openListenTogetherMembers: \(\) -> Unit = \{ showListenTogetherMembers = true \}\n",
+                     "    val openListenTogetherMembers: () -> Unit = onListenTogether\n",
+                     "NowPlayingScreen: members opener")
+        t = sub_once(t, r"[ \t]*PlayerBackHandler\(enabled = showListenTogetherMembers\) \{ showListenTogetherMembers = false \}\n\n",
+                     "", "NowPlayingScreen: members back handler")
+        t = drop_block(t, r"if \(showListenTogetherMembers\) \{",
+                       "NowPlayingScreen: members sheet")
+        return t
+
+    patch(f"{ui}/player/NowPlayingScreen.kt", now_playing)
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -762,7 +875,7 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
-               strip_ai_stack, patch_ai_call_sites, strip_foreign_abis, strip_resources, filter_locales,
+               strip_ai_stack, patch_ai_call_sites, patch_ai_ui, strip_foreign_abis, strip_resources, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
