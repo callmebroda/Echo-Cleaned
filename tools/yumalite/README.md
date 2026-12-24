@@ -22,6 +22,8 @@ python3 yumalite.py verify --dest ./x
 | `res` | non-English `values-*` removed; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
 | `images` | PNGs over 100 KB re-encoded as WebP |
 | `fonts` | variable axes pinned except weight, glyphs subset to Latin |
+| `ai/together` | the AI and Together settings screens, their routes and their UI entries removed |
+| `delete` | the AI translation service deleted; its two call sites become no-ops |
 | `ci` | `build-yuma.yml`, triggered by `yuma-v*` tags, a daily upstream check, or manually |
 
 ## Requirements
