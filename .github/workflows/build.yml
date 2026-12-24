@@ -21,7 +21,7 @@ on:
           - assembleDebug
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   # Must stay inside the workspace: upload-artifact rejects paths with "..".
@@ -112,6 +112,22 @@ jobs:
           path: ${{ env.UPSTREAM_DIR }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: warn
           retention-days: 14
+
+
+      - name: Publish to Releases
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          if [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}"; else TAG="echo-latest"; fi
+          APK=$(find "$UPSTREAM_DIR/app/build/outputs/apk" -name "*.apk" | head -1)
+          OUT="echo-cleaned-${TAG}-arm64.apk"
+          cp "$APK" "$OUT"
+          gh release view "$TAG" > /dev/null 2>&1 || \
+            gh release create "$TAG" --title "Echo Cleaned ${TAG}" \
+              --notes "Built automatically from upstream."
+          gh release upload "$TAG" "$OUT" --clobber
 
       - name: Upload the strip report
         if: always()
