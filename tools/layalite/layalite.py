@@ -244,7 +244,19 @@ def strip_ai_stack(root):
             write(f, t2)
             log("ai", f"dropped onnxruntime from :{mod}")
 
+    # Google Play Services (Cast + Wear) and what it drags in (firebase-encoders)
+    f = os.path.join(root, "app/build.gradle.kts")
+    if os.path.exists(f):
+        t = read(f)
+        t2 = re.sub(r'\n *[a-z]*[Ii]mplementation\("com\.google\.android\.gms:[^\n]*', "", t)
+        if t2 != t:
+            write(f, t2)
+            log("ai", "dropped play-services (cast, wearable) from :app")
+
     for rel in (
+        "app/src/main/java/com/music/laya/playback/cast",
+        "app/src/main/java/com/music/laya/ui/components/CastDialog.kt",
+        "app/src/main/java/com/music/laya/wear",
         "shared/src/commonMain/kotlin/com/music/laya/playback/smart",
         "shared/src/commonMain/kotlin/com/music/laya/playback/karaoke",
         "shared/src/commonMain/kotlin/com/music/laya/data/aifilter",
