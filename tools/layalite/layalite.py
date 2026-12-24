@@ -839,6 +839,7 @@ jobs:
             gh release create "$TAG" --title "Laya Cleaned ${TAG}" \\
               --notes "Built from upstream ${{ needs.check.outputs.ref }}."
           gh release upload "$TAG" "$OUT" --clobber
+          gh release edit "$TAG" --draft=false > /dev/null 2>&1 || true
 
       - name: Upload the strip report
         if: always()
