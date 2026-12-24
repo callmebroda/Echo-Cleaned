@@ -732,6 +732,35 @@ def verify(root):
     wf = os.path.join(root, ".github/workflows")
     check("build-yuma.yml present", os.path.exists(os.path.join(wf, "build-yuma.yml")))
 
+    # an import whose symbol is gone is a hard Kotlin error
+    bodies = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if f.endswith(".kt"):
+                t = read(os.path.join(base, f))
+                bodies.append("\n".join(l for l in t.splitlines()
+                                        if not l.lstrip().startswith("import ")))
+    dangling = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith(".kt"):
+                continue
+            for line in read(os.path.join(base, f)).splitlines():
+                m = re.match(r"import\s+([\w.]+)$", line.strip())
+                if not m:
+                    continue
+                full = m.group(1)
+                if not full.startswith(("re.muwmix.yuma", "com.muwmx")):
+                    continue
+                name = full.rsplit(".", 1)[-1]
+                if not any(re.search(r"\b" + re.escape(name) + r"\b", b) for b in bodies):
+                    dangling.append(f"{f}:{name}")
+    check("no dangling imports", not dangling, str(dangling[:4]))
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
