@@ -561,6 +561,11 @@ jobs:
             -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -validity 10000
 
       - name: Build
+        env:
+          # the build-time addon that upstream's own CI seeds from repo secrets
+          NIGHTLY_URL: ${{ secrets.NIGHTLY_URL }}
+          NIGHTLY_TOKEN: ${{ secrets.NIGHTLY_TOKEN }}
+          NIGHTLY_UA: ${{ secrets.NIGHTLY_UA }}
         run: |
           cd "$UPSTREAM_DIR"
           chmod +x gradlew
