@@ -1,6 +1,6 @@
 # Stream Clean
 
-Build recipes for two Android music players, each stripped down to what I actually use.
+Build recipes for three Android music players, each stripped down to what I actually use.
 
 Nothing from either app lives in this repository. A build clones upstream, applies the removal
 rules, checks the result, and compiles. When upstream changes, the next build picks it up — there
@@ -10,6 +10,7 @@ is nothing to sync by hand.
 |---|---|---|---|---|
 | Echo Cleaned | [Echo Music](https://github.com/EchoMusicApp/Echo-Music) | `tools/echolite` | `v*` | `com.broda.echo` |
 | Laya Cleaned | [Laya](https://github.com/impin2rex/Laya) | `tools/layalite` | `laya-v*` | `com.broda.laya` |
+| Yuma Cleaned | [YumaPlayer](https://github.com/MuwMx/YumaPlayer) | `tools/yumalite` | `yuma-v*` | `com.broda.yuma` |
 
 Each has its own workflow and its own tag prefix. One never starts the other, and neither runs on
 a plain commit.
@@ -52,6 +53,19 @@ subset to Latin.
 reports an E-AC-3 decoder, and starts off.
 
 **Left alone:** Tidal, Qobuz, the addon sources, automix and karaoke.
+
+## Yuma Cleaned
+
+YumaPlayer, built for the phone alone.
+
+**Removed:** the gms and tv source sets · the distribution, device and ABI flavour dimensions ·
+non-English resources and the low-density buckets · unreferenced icons · most of the bundled font
+data, subset to Latin.
+
+**Changed:** the app installs as `com.broda.yuma` and reports itself as the foss, mobile, arm64
+variant — the fields its code reads for those values are still set.
+
+**Left alone:** Spotify, Last.fm, ListenBrainz, Discord presence and the addon sources.
 
 ---
 
