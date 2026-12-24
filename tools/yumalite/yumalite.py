@@ -200,6 +200,37 @@ def promote_foss_sourceset(root):
             log("flavours", f"deleted {d} source set")
 
 
+def disable_ai_and_together(root):
+    """Remove the AI and Together settings screens and the routes into them."""
+    nav = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/navigation/NavigationSettingsRoutes.kt")
+    s = read(nav)
+    for route in ("settings/ai_integration", "settings/music_together"):
+        m = re.search(r'\n *yumaComposable\("%s"\)\s*\{' % re.escape(route), s)
+        if not m:
+            raise RuleError(f"route not found: {route}")
+        end = match_brace(s, s.index("{", m.end() - 1)) + 1
+        s = s[:m.start()] + s[end:]
+    write(nav, s)
+    log("ai/together", "settings routes removed")
+
+    targets = (
+        "app/src/main/kotlin/re/muwmix/yuma/ui/menu/player/PlayerMenuActionGrid.kt",
+        "app/src/main/kotlin/re/muwmix/yuma/ui/player/host/NavigationToolbarBridge.kt",
+        "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/SettingsDataBuilders.kt",
+        "app/src/main/kotlin/re/muwmix/yuma/ui/screens/settings/account/AccountSettings.kt",
+    )
+    for rel in targets:
+        p = os.path.join(root, rel)
+        if not os.path.exists(p):
+            continue
+        t = read(p)
+        t2 = t.replace('navController.navigate("settings/ai_integration")', "Unit")
+        t2 = t2.replace('navController.navigate("settings/music_together")', "Unit")
+        if t2 != t:
+            write(p, t2)
+    log("ai/together", "entry points neutralised")
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -546,6 +577,14 @@ def verify(root):
     check("no flavour dimension", "flavorDimensions" not in g and not re.search(r"productFlavors\s*\{", g))
     check("single arm64 abi filter", 'abiFilters += listOf("arm64-v8a")' in g)
     check("flavour fields kept", '"DISTRIBUTION"' in g and '"DEVICE"' in g and '"ARCHITECTURE"' in g)
+    bad_routes = []
+    for base, _, fs in os.walk(root):
+        for f in fs:
+            if f.endswith(".kt"):
+                t = read(os.path.join(base, f))
+                if 'navigate("settings/ai_integration")' in t or 'navigate("settings/music_together")' in t:
+                    bad_routes.append(f)
+    check("no route into AI or Together", not bad_routes, str(bad_routes[:3]))
     check("no flavour-scoped dependencies",
           not re.search(r'\bgms(?:Implementation|Api|CompileOnly)\b', g))
 
@@ -600,7 +639,7 @@ def fetch(dest, ref):
 
 
 def strip(root):
-    for fn in (strip_settings, strip_app_gradle, promote_foss_sourceset,
+    for fn in (strip_settings, strip_app_gradle, promote_foss_sourceset, disable_ai_and_together,
                strip_foreign_abis, strip_resources,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
