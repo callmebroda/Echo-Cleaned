@@ -1362,6 +1362,14 @@ def _drop_text(s, text, what):
     return s.replace(text, "", 1)
 
 
+def _swap_text(s, text, repl, what):
+    """Replace one exact block of text; it has to appear exactly once."""
+    n = s.count(text)
+    if n != 1:
+        raise RuleError(f"{what}: anchor matched {n} times")
+    return s.replace(text, repl, 1)
+
+
 def _drop_region(s, start_pat, end_pat, what):
     """Delete one region: from the start of `start_pat` to the end of `end_pat`.
 
@@ -1502,6 +1510,17 @@ def strip_music_recognition(root):
     s = _drop_lines(s, "import echo.music.iad1tya.db.entities.RecognitionHistory",
                    "RecognitionHistory import")
     s = _drop_lines(s, "RecognitionHistory::class,", "RecognitionHistory entity")
+    # Room will not drop a table from the newest auto-migration on its own: the
+    # 51 -> 52 step needs a spec that names it.
+    s = _swap_text(s, "      AutoMigration(from = 51, to = 52),",
+                   "      AutoMigration(from = 51, to = 52, spec = Migration51To52Spec::class),",
+                   "51 -> 52 auto migration")
+    s = s.rstrip("\n") + (
+        "\n\n// The recognition history table is gone: the 51 -> 52 auto-migration drops it.\n"
+        "@DeleteTable.Entries(\n"
+        '  DeleteTable(tableName = "recognition_history"),\n'
+        ")\n"
+        "class Migration51To52Spec : AutoMigrationSpec\n")
     write(p, s)
 
     p = os.path.join(root, "core/src/main/kotlin/echo/music/iad1tya/db/DatabaseDao.kt")
