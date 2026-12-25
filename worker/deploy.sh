@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 
 : "${ADDON_KEY:?the passphrase the app will send}"
 : "${UPSTREAM_KEY:?the nightly API's apiKey header}"
-: "${UPSTREAM_UA:=Carmen/1.0}"
+: "${UPSTREAM_UA:?the nightly API's User-Agent}"
 : "${INNERTUBE_KEY:?YouTube Music's public web client key, for search}"
 
 # The account needs a workers.dev subdomain once; a no-op if it already has one.

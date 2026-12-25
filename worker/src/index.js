@@ -22,7 +22,7 @@
  *
  *   ADDON_KEY        secret  the passphrase the app sends
  *   UPSTREAM_KEY     secret  the nightly API's apiKey header
- *   UPSTREAM_UA      secret  the nightly API's User-Agent
+ *   UPSTREAM_UA      secret  the nightly API's User-Agent (no default: it is half the credential)
  *   UPSTREAM_URL     var     https://data.kouzu.in/api/v1/stream/lossless
  *   INNERTUBE_KEY    secret  YouTube Music's public web client key (search)
  *   INNERTUBE_CLIENT var     WEB_REMIX
@@ -120,7 +120,7 @@ async function upstreamStream(env, id) {
   const response = await fetch(url.toString(), {
     headers: {
       apiKey: env.UPSTREAM_KEY || "",
-      "User-Agent": env.UPSTREAM_UA || "Carmen/1.0",
+      "User-Agent": env.UPSTREAM_UA || "",
       accept: "application/json, */*",
     },
     redirect: "manual",
@@ -350,7 +350,7 @@ export default {
       const audio = await fetch(resolved.url, {
         headers: {
           ...(range ? { range } : {}),
-          "user-agent": env.UPSTREAM_UA || "Carmen/1.0",
+          "user-agent": env.UPSTREAM_UA || "",
         },
       });
       const headers = new Headers();
