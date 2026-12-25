@@ -167,8 +167,12 @@ jobs:
             --jq '[.[] | select(.tag_name | startswith("bitchord-v"))][0].created_at // empty' 2>/dev/null || true)
           CHANGES=""
           if [ -n "$SINCE" ]; then
-            CHANGES=$(gh api "repos/${{ github.repository }}/commits?since=${SINCE}&per_page=50" \
-              --jq '.[].commit.message | split("\n")[0]' 2>/dev/null | sed 's/^/- /' | head -20 || true)
+            # Only this app's own changes: its pipeline and its workflow.
+            CHANGES=$( { gh api "repos/${{ github.repository }}/commits?since=${SINCE}&per_page=50&path=tools/bitchordlite" \
+                           --jq '.[].commit.message | split("\n")[0]';
+                         gh api "repos/${{ github.repository }}/commits?since=${SINCE}&per_page=50&path=.github/workflows/build-bitchord.yml" \
+                           --jq '.[].commit.message | split("\n")[0]'; } 2>/dev/null \
+              | awk '!seen[$0]++' | sed 's/^/- /' | head -20 || true)
           fi
           REF="${{ needs.check.outputs.ref }}"
           [ -n "$REF" ] || REF="main"
