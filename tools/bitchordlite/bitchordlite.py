@@ -371,6 +371,7 @@ CAST_STUB = '''package com.music.bitchord.playback.cast
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import android.net.Uri
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CoroutineScope
 
@@ -434,9 +435,10 @@ class CastPlayback(
     fun release() = Unit
 
     companion object {
-        /** What a URL holds, from its extension. */
-        fun mimeTypeOf(url: String): String {
-            val path = url.substringBefore('?').lowercase()
+        /** What a URL holds, from its query or its extension. */
+        fun mimeTypeOf(uri: Uri): String {
+            uri.getQueryParameter("mime")?.takeIf { it.isNotBlank() }?.let { return it }
+            val path = uri.lastPathSegment?.lowercase().orEmpty()
             return when {
                 path.endsWith(".flac") -> "audio/flac"
                 path.endsWith(".m4a") || path.endsWith(".mp4") -> "audio/mp4"
@@ -554,6 +556,46 @@ object WearBridge {
 }
 '''
 
+PRIMARY_BUTTON = '''package com.music.bitchord.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+
+/** A page's one big action: full width, fully rounded. */
+@Composable
+internal fun PrimaryButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp)
+            .alpha(if (enabled) 1f else 0.35f)
+            .clip(RoundedCornerShape(25.dp))
+            .background(MaterialTheme.colorScheme.primary)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onPrimary,
+        )
+    }
+}
+'''
+
 DRIVE_AUTH_STUB = '''package com.music.bitchord.data.backup
 
 import android.app.PendingIntent
@@ -630,6 +672,15 @@ def strip_gms(root):
         write(p, s)
         log("gms", "dropped from :app: " + ", ".join(dropped))
 
+    # the dev/prod flavour is gone, so the cleartext allowance that hung on it is
+    policy = os.path.join(root, SRC, "data/sources/CleartextPolicy.kt")
+    s2 = read(policy)
+    s2 = _swap_text(s2, '    return BuildConfig.FLAVOR == "dev" || isLocalNetworkHost(host)',
+                    "    return isLocalNetworkHost(host)", "CleartextPolicy BuildConfig.FLAVOR")
+    write(policy, s2)
+    log("gradle", "cleartext stays allowed on the local network only: no dev flavour to allow it everywhere")
+
+
     # the Cast options provider and the watch command service leave the manifest
     p = os.path.join(root, "app/src/main/AndroidManifest.xml")
     s = read(p)
@@ -674,6 +725,10 @@ def strip_gms(root):
     write(os.path.join(root, SRC, "wear/WearBridge.kt"), WEAR_BRIDGE_STUB)
     write(os.path.join(root, SRC, "data/backup/DriveAuth.kt"), DRIVE_AUTH_STUB)
     log("gms", "CastPlayback, CastController, WearBridge and DriveAuth replaced with inert stand-ins")
+
+    # PrimaryButton was defined in the Wear OS page and is used by the backup
+    # screen too, so it moves to a file of its own rather than going with it.
+    write(os.path.join(root, SRC, "ui/screens/PrimaryButton.kt"), PRIMARY_BUTTON)
 
     for rel in (
         f"{SRC}/playback/cast/CastOptionsProvider.kt",
@@ -1009,6 +1064,15 @@ def strip_ui_entry_points(root):
     write(p, s)
     log("ui", "ListenTogetherScreen, ListenTogetherSheets and PartyServerEditor deleted, with the "
               "dialog MainActivity opened for them")
+
+    # The player's Listen Together callback is gone from its caller, so the
+    # parameter gets a default instead of being required.
+    p = os.path.join(root, "sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/NowPlayingScreen.kt")
+    s = read(p)
+    s = _swap_text(s, "\n    onListenTogether: () -> Unit,", "\n    onListenTogether: () -> Unit = {},",
+                   "NowPlayingScreen onListenTogether default")
+    write(p, s)
+    log("ui", "the player's Listen Together callback defaults to doing nothing")
 
     # The settings rows.
     p = os.path.join(root, SRC, "ui/screens/SettingsSheet.kt")
