@@ -625,6 +625,10 @@ export default {
       audioQuality: resolved.quality || "lossless",
       codec: resolved.codec || "flac",
       container: "flac",
+      // What the URL points at: a plain file, not an HLS or DASH manifest, and
+      // no DRM — the addon protocol asks for both to be stated up front.
+      manifest: "none",
+      encrypted: false,
       mimeType: "audio/flac",
     };
     if (resolved.sampleRate) body.sampleRate = resolved.sampleRate;
