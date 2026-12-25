@@ -168,8 +168,11 @@ jobs:
           OUT="echo-cleaned-${TAG}-arm64.apk"
           cp "$APK" "$OUT"
           gh release view "$TAG" > /dev/null 2>&1 || \
-            gh release create "$TAG" --title "Echo Cleaned ${TAG}" \
-              --notes "Built from upstream ${{ needs.check.outputs.ref }}."
+            VER="${TAG##*-v}"
+            REF="${{ needs.check.outputs.ref }}"
+            [ -n "$REF" ] || REF="main"
+            gh release create "$TAG" --title "Echo Cleaned ${VER}" \
+              --notes "Built from upstream ${REF}."
           gh release upload "$TAG" "$OUT" --clobber
           gh release edit "$TAG" --draft=false > /dev/null 2>&1 || true
 
