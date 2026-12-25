@@ -56,12 +56,12 @@ reports an E-AC-3 decoder, and starts off.
 **Songs only, no lag:** the music video never loads — the video engine is inert, the player reports no
 video support and the video choice is forced to audio-only, so no video stream is fetched and no second
 player is built for a track's picture. The animated cover (a looping video clip looked up per track)
-is forced off and its cache is never opened. Read-ahead still fetches the next track's opening
-megabyte, but no longer downloads the whole file behind it. At launch the first frame no longer waits
-on the startup thread, which opens the keystore-backed stores, the source registry and the lossless
-sessions off the main thread.
+is forced off and its cache is never opened. At launch the first frame no longer waits on the startup
+thread, which opens the keystore-backed stores, the source registry and the lossless sessions off the
+main thread.
 
-**Left alone:** Tidal, Qobuz, the addon sources, automix and karaoke.
+**Left alone:** Tidal, Qobuz, the addon sources, read-ahead (the next track's prefetch) and the
+lossless/source probe, automix and karaoke.
 
 ## Yuma Cleaned
 

@@ -1028,13 +1028,16 @@ def strip_play_lag(root):
       with a TextureView, and a second [SimpleCache] opened at launch for it. The
       switch is forced off at the source, so no lookup runs and no clip is drawn,
       and the cache is never opened.
-    * **Read-ahead's whole-track download.** The opening megabyte of the next track
-      stays, so it still starts at once; the fetch of the whole file after it — up
-      to four attempts, tens of megabytes for a lossless copy — is gone.
     * **The launch join.** The startup thread opens the keystore-backed stores, the
       source registry and the lossless sessions. Nothing the first frame draws
       needs them synchronously (the source list is a StateFlow, published as soon
       as the thread gets there), so the main thread no longer waits for it.
+
+    Read-ahead, the lossless/source probe and the sources are deliberately left
+    alone: the next track's prefetch, the FLAC lookup and the addon sources are
+    what the listener uses, and none of them sits on the play path's critical
+    edge — a track starts on the first source that answers and the lossless copy
+    swaps in behind it.
     """
     # ── the music video: never resolved, never drawn ────────────────────
     p = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/MusicVideoPlayer.kt")
@@ -1125,14 +1128,6 @@ def strip_play_lag(root):
     write(p, s)
     log("canvas", "CanvasCache.init is a no-op: its SimpleCache is not opened at launch, and "
                   "its factory passes through if anything ever asked for one")
-
-    # ── read-ahead: the next track's opening, not the whole file ─────────
-    p = os.path.join(root, "app/src/main/java/com/music/laya/playback/AudioCache.kt")
-    s = read(p)
-    s = _drop_lines(s, "fetchWhole(next)", "read-ahead whole-track fetch")
-    write(p, s)
-    log("readahead", "the next track's opening megabyte is still fetched ahead; the "
-                     "whole-track download after it is not")
 
     # ── launch: the main thread no longer waits for the startup thread ───
     p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
@@ -2434,13 +2429,6 @@ def verify(root):
         check("launch does not open the canvas cache", "CanvasCache.init(" not in t)
         check("launch does not wait on the startup thread",
               "backgroundInit.join()" not in t)
-
-    # read-ahead still fetches the next track's opening, not the whole file
-    ac = os.path.join(root, "app/src/main/java/com/music/laya/playback/AudioCache.kt")
-    if os.path.exists(ac):
-        t = read(ac)
-        check("read-ahead fetches no whole track",
-              "fetchWhole(next)" not in t and "fetch(next, 0, PRELOAD_BYTES)" in t)
 
     print()
     for c in ok:

@@ -27,7 +27,6 @@ python3 layalite.py verify --dest ./x
 | `launch` | no network or model work at launch, and the first frame no longer waits on the startup thread (it opens the keystore-backed stores, the source registry and the lossless sessions) |
 | `video` | songs only: the music video is never resolved, drawn or offered — the video engine wants no picture, resolves no stream and claims no surface; the player host reports no video support; the video choice is forced to audio-only; no video version is looked up. The audio-version swap (a video row playing its official audio release) is left alone |
 | `canvas` | the animated cover (a looping video clip fetched per track) is forced off and its cache is never opened |
-| `readahead` | the next track's opening megabyte is still fetched ahead; the whole-track download after it is not |
 | `images` | PNGs over 100 KB re-encoded as WebP |
 | `fonts` | variable axes pinned except weight, glyphs subset to Latin |
 | `ci` | `build-laya.yml`, triggered by `laya-v*` tags or manually |
