@@ -1246,6 +1246,20 @@ def strip_cold_start_alloc(root):
     log("launch", "BluetoothAudioTracker.start is a no-op without the Bluetooth permission: "
                   "no SecurityException, no binder round trip at launch")
 
+    # ── the BotGuard WebView: minted on demand, not at launch ────────────
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/innertube/"
+                           "InnerTubeXResolver.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "                extractor.prewarm()\n"), (
+        "                // No prewarm: it mints a BotGuard PoToken in a hidden WebView, and\n"
+        "                // loading the Chromium WebView costs tens of MB and seconds of work\n"
+        "                // at launch. The token is minted on demand when a track needs one.\n"),
+        "InnerTubeXResolver warm prewarm")
+    write(p, s)
+    log("launch", "the InnerTubeX warm-up no longer prewarms the BotGuard WebView: the WebView "
+                  "loads only when a track actually needs a PoToken")
+
     # ── Home's tail: after the core feed, one response at a time ─────────
     p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
     s = read(p)
@@ -2684,6 +2698,12 @@ def verify(root):
               "launch {\n                    waitForCoreFeed()\n"
               "                    if (!isCurrentHomeLoad(identity, generation)) return@launch\n"
               "                    YtMusicRepository.homeRecentlyPlayed()" in lh)
+
+    itx = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/innertube/"
+                             "InnerTubeXResolver.kt")
+    if os.path.exists(itx):
+        check("the InnerTubeX warm-up does not prewarm the BotGuard WebView",
+              "extractor.prewarm()" not in read(itx))
 
     print()
     for c in ok:
