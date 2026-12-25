@@ -12,9 +12,27 @@ FLAC nightly API behind a passphrase.
 | `GET {base}/stream/{id}` | `{url, format, quality, codec, container, mimeType, …}` — the nightly API's stream URL |
 | `GET {base}?id={id}` | the same, for Laya, which asks this way when the addon has an apiKey |
 | `GET {base}/audio/{id}` | the audio itself, proxied (used when `PROXY_AUDIO = "1"`) |
+| `GET {base}/diag` | what the worker's own egress got back: status, timing and a short body sample from each upstream call |
 
 Search reads YouTube Music's public web search — the nightly API only answers for a track id, so
 something has to turn a query into ids. Everything else is the nightly API.
+
+Two sources race, and the first that answers wins: the `music.youtube.com/search?q=` page (a plain
+GET, whose `initialData` block carries the same JSON the API returns) and the innertube
+`/youtubei/v1/search` API with the `INNERTUBE_*` client. Both are needed: innertube is the cleaner
+source but answers `403 "Sorry…"` to Cloudflare egress IPs when YouTube's bot check dislikes them,
+while the page keeps answering. The race is bounded by `SEARCH_TIMEOUT_MS`, so a challenged source
+costs nothing when the other one works. If neither answers, the route returns `{"tracks":[]}` with
+`200` rather than a `5xx`: the addon protocol has no error envelope, so a 5xx there just makes the
+app mark the addon as broken. A failed search is logged with `console.warn`.
+
+The nightly API takes its key as `X-API-Key: <key>` or `Authorization: Bearer <key>` — an `apiKey`
+header alone is answered `401 API key required`. The worker sends both (plus `apiKey`, for any
+deployment that still wants it).
+
+`/diag` is behind the passphrase like every other route and returns no credential — only status
+codes, timings and the first bytes of each answer. It is the fastest way to tell "the upstream
+said no" apart from "the worker never got an answer".
 
 ## The passphrase
 
