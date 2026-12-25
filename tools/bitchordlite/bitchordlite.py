@@ -929,8 +929,21 @@ def neutralise_launch_work(root):
         "        // and InnerTubeX, and nothing the first frame draws waits on them.\n"),
         "backgroundInit.join")
     write(p, s)
+
+    # TrackAnalyzer's init called AutomixModels.install(context) too, with the
+    # PlaybackService as the context. The service is not attached yet when the
+    # field is built, so applicationContext is null and the constructor throws:
+    # the app died before the first screen. The Application call is gone above
+    # and every other use of filesDir is null-safe, so the line goes.
+    p = os.path.join(root, SRC, "playback/smart/TrackAnalyzer.kt")
+    s = read(p)
+    s = _drop_lines(s, "        AutomixModels.install(context)",
+                    "TrackAnalyzer AutomixModels.install call")
+    write(p, s)
     log("launch", "startup no longer runs CanvasCache.init, KaraokeDevice.install or "
-                  "AutomixModels.install, and the main thread no longer joins the startup thread")
+                  "AutomixModels.install, the analyzer does not install the models with an "
+                  "unattached service as context, and the main thread no longer joins the "
+                  "startup thread")
 
 
 def strip_play_lag(root):
@@ -1570,6 +1583,12 @@ def verify(root):
         if needle in launch:
             fail("launch", f"BitChordApplication still runs {needle}")
     ok("no launch work: no canvas cache, no model downloads, no join")
+
+    analyzer = read(os.path.join(root, SRC, "playback/smart/TrackAnalyzer.kt"))
+    if "AutomixModels.install(" in analyzer:
+        fail("launch", "TrackAnalyzer still calls AutomixModels.install(context) with the "
+                       "service as context - it throws before onCreate")
+    ok("the analyzer does not install the models with an unattached service as context")
 
     # ── the workflow ────────────────────────────────────────────────────
     wf = os.path.join(root, ".github/workflows/build-bitchord.yml")
