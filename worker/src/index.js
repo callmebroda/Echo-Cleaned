@@ -560,17 +560,19 @@ export default {
     }
 
     const { pathKey, rest } = splitPath(url.pathname);
+    const route = rest[0] || "";
+    const tail = rest.slice(1).join("/");
+
+    // The manifest is public: BitChord reads it without credentials to learn
+    // what the addon is, and the passphrase is checked on everything else.
+    if (route === "manifest.json") return json(MANIFEST);
+
     const presented = headerKey(request) || pathKey || url.searchParams.get("key");
     if (!sameKey(presented, env.ADDON_KEY)) {
       return json({ error: "unauthorized" }, 401, { "www-authenticate": "Bearer" });
     }
 
-    const route = rest[0] || "";
-    const tail = rest.slice(1).join("/");
-
     if (route === "health") return json({ ok: true });
-
-    if (route === "manifest.json") return json(MANIFEST);
 
     if (route === "search") {
       const query = (url.searchParams.get("q") || "").trim();
