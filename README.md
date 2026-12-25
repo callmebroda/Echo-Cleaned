@@ -139,13 +139,6 @@ longer waits on the startup thread.
 **Left alone:** the addon sources, the lossless/source probe, read-ahead, SMB, WebDAV, Last.fm,
 ListenBrainz, Discord, Spotify, the Android Auto surface and the JioSaavn source.
 
-## The addon worker
-
-`worker/` is a Cloudflare Worker that speaks the addon protocol both BitChord and Laya implement
-(`/manifest.json`, `/search`, `/stream/{id}`) and fronts a FLAC lossless API behind a passphrase.
-See [worker/README.md](worker/README.md) — it holds no credentials; the passphrase and the
-upstream's key live in Cloudflare secrets.
-
 ## Changing a rule
 
 Rules live in the pipeline for each build and run in order. When upstream moves something the run
