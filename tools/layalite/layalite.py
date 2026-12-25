@@ -1009,6 +1009,149 @@ def neutralise_feature_objects(root):
     log("bestpart", "Best Part inert: no most-replayed fetch on the play path, nothing cached")
 
 
+def strip_play_lag(root):
+    """Songs only: no video loaded or drawn at play, and less competing with the first note.
+
+    Everything here is what ran on *every* song, not once at install:
+
+    * **The music video.** With "prefer music-only" on, a video track still had its
+      picture loaded: [MusicVideoEngine] resolved a video stream through InnerTubeX
+      and opened a second, silent ExoPlayer for it, on top of the one playing the
+      audio. The engine is inert at the source — no picture is wanted, none is
+      resolved, no player is built and no surface is claimed — so no caller can
+      start it. The host reports no video support and the choice is forced to
+      audio-only, so no video surface, toggle or PiP window is offered either. The
+      audio-version swap (a video row playing its official audio release) is
+      untouched: it is about audio, not video.
+    * **The animated cover (Spotify Canvas).** On by default: a looping video clip
+      looked up over the network for every track and played on another ExoPlayer
+      with a TextureView, and a second [SimpleCache] opened at launch for it. The
+      switch is forced off at the source, so no lookup runs and no clip is drawn,
+      and the cache is never opened.
+    * **Read-ahead's whole-track download.** The opening megabyte of the next track
+      stays, so it still starts at once; the fetch of the whole file after it — up
+      to four attempts, tens of megabytes for a lossless copy — is gone.
+    * **The launch join.** The startup thread opens the keystore-backed stores, the
+      source registry and the lossless sessions. Nothing the first frame draws
+      needs them synchronously (the source list is a StateFlow, published as soon
+      as the thread gets there), so the main thread no longer waits for it.
+    """
+    # ── the music video: never resolved, never drawn ────────────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/MusicVideoPlayer.kt")
+    s = read(p)
+    s = _blank_body(s, "    private fun wanted(): Song?", "return null",
+                    "MusicVideoEngine.wanted")
+    s = _blank_body(s, "    fun prefetch(videoId: String)", "return",
+                    "MusicVideoEngine.prefetch")
+    s = _blank_body(s, "    suspend fun hasPicture(videoId: String): Boolean =", "false",
+                    "MusicVideoEngine.hasPicture")
+    s = _blank_body(s, "    internal fun claim(view: TextureView, priority: Int): () -> Unit",
+                    "return {}", "MusicVideoEngine.claim")
+    write(p, s)
+    log("video", "MusicVideoEngine inert: no picture wanted, none resolved (hasPicture false, "
+                 "prefetch and claim are no-ops), so no video stream is fetched and no second "
+                 "ExoPlayer is built")
+
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/"
+                           "MusicVideoChoice.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    fun pictureWanted(song: Song?, preferMusicOnly: Boolean, watching: String?, "
+        "hiding: String?): Boolean =\n"
+        "        song != null && (watching == song.videoId || (song.isVideo && "
+        "!preferMusicOnly && hiding != song.videoId))\n"), (
+        "    fun pictureWanted(song: Song?, preferMusicOnly: Boolean, watching: String?, "
+        "hiding: String?): Boolean =\n"
+        "        false\n"), "MusicVideoChoice.pictureWanted")
+    write(p, s)
+    log("video", "MusicVideoChoice forced to audio-only: no track ever wants a picture up")
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/AndroidPlayerHost.kt")
+    s = read(p)
+    s = _swap_text(s, "    override val musicVideoSupported: Boolean get() = true",
+                   "    override val musicVideoSupported: Boolean get() = false",
+                   "AndroidPlayerHost.musicVideoSupported")
+    write(p, s)
+    log("video", "the player host reports no music video support: no video surface, "
+                 "toggle or PiP window is offered")
+
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/"
+                           "YtMusicRepository.kt")
+    s = read(p)
+    s = _blank_body(s, "    suspend fun resolveVideo(song: Song): Song?", "return null",
+                    "YtMusicRepository.resolveVideo")
+    write(p, s)
+    log("video", "YtMusicRepository.resolveVideo answers null without a search: no "
+                 "video version is looked up on the play path")
+
+    # ── the animated cover: a looping video, off, and its cache unopened ─
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/"
+                           "AppSettings.kt")
+    s = read(p)
+    s = _swap_text(s, "val animatedCanvas = MutableStateFlow(true)",
+                   "val animatedCanvas = MutableStateFlow(false)", "animatedCanvas default")
+    s = _swap_text(s, "animatedCanvas.value = prefs.getBoolean(KEY_ANIMATED_CANVAS, true)",
+                   "animatedCanvas.value = false", "animatedCanvas load")
+    s = _swap_text(s, (
+        "    fun setAnimatedCanvas(value: Boolean) {\n"
+        "        animatedCanvas.value = value\n"
+        "        prefs.edit().putBoolean(KEY_ANIMATED_CANVAS, value).apply()\n"
+        "    }\n"), (
+        "    fun setAnimatedCanvas(value: Boolean) {\n"
+        "        // Off for good: the cover's clip is a video, fetched and decoded per track.\n"
+        "        animatedCanvas.value = false\n"
+        "    }\n"), "setAnimatedCanvas")
+    write(p, s)
+    log("canvas", "animated canvas forced off at the source: no clip lookup, no clip played, "
+                  "and the switch cannot turn it back on")
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/data/canvas/CanvasCache.kt")
+    s = read(p)
+    s = _blank_body(s, "    fun init(context: Context)", "",
+                    "CanvasCache.init")
+    s = _swap_text(s, (
+        "    fun dataSourceFactory(upstream: DataSource.Factory): DataSource.Factory =\n"
+        "        CacheDataSource.Factory()\n"
+        "            .setCache(cache)\n"
+        "            .setUpstreamDataSourceFactory(upstream)\n"
+        "            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)\n"), (
+        "    fun dataSourceFactory(upstream: DataSource.Factory): DataSource.Factory =\n"
+        "        // No clip is fetched, so the cache is never opened and nothing is wrapped.\n"
+        "        if (!::cache.isInitialized) upstream else CacheDataSource.Factory()\n"
+        "            .setCache(cache)\n"
+        "            .setUpstreamDataSourceFactory(upstream)\n"
+        "            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)\n"),
+        "CanvasCache.dataSourceFactory")
+    write(p, s)
+    log("canvas", "CanvasCache.init is a no-op: its SimpleCache is not opened at launch, and "
+                  "its factory passes through if anything ever asked for one")
+
+    # ── read-ahead: the next track's opening, not the whole file ─────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/playback/AudioCache.kt")
+    s = read(p)
+    s = _drop_lines(s, "fetchWhole(next)", "read-ahead whole-track fetch")
+    write(p, s)
+    log("readahead", "the next track's opening megabyte is still fetched ahead; the "
+                     "whole-track download after it is not")
+
+    # ── launch: the main thread no longer waits for the startup thread ───
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+    s = _drop_call(s, r"CanvasCache\.init\(", "CanvasCache.init call", above_comments=True)
+    s = _swap_text(s, (
+        "        com.music.laya.data.presence.AndroidPresence.install(this)\n"
+        "        backgroundInit.join()\n"), (
+        "        com.music.laya.data.presence.AndroidPresence.install(this)\n"
+        "        // The startup thread is left to finish on its own. It opens the keystore-backed\n"
+        "        // stores, the source registry and the lossless sessions, and nothing the first\n"
+        "        // frame draws waits on them: the source list is a StateFlow, published the moment\n"
+        "        // the thread gets there. Joining it held the first frame behind three encrypted\n"
+        "        // prefs opens.\n"), "backgroundInit.join")
+    write(p, s)
+    log("launch", "the main thread no longer joins the startup thread, and the canvas cache "
+                  "is not opened at launch")
+
+
 def strip_cast_and_wear(root):
     """Remove Google Play Services: the Cast sender and the watch app bridge.
 
@@ -2244,6 +2387,61 @@ def verify(root):
           "cast.active" not in psvc and "castPlayback" not in psvc
           and "WearBridge" not in psvc and "CastController" not in psvc)
 
+    # songs only: the music video is never resolved, drawn or offered
+    mv = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/MusicVideoPlayer.kt")
+    if os.path.exists(mv):
+        t = read(mv)
+        check("the music video engine never wants a picture",
+              "private fun wanted(): Song? { return null }" in t)
+        check("no music video stream is resolved or drawn",
+              "suspend fun hasPicture(videoId: String): Boolean = false" in t
+              and "fun prefetch(videoId: String) { return }" in t
+              and "internal fun claim(view: TextureView, priority: Int): () -> Unit { return {} }" in t)
+    mvc = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/"
+                             "MusicVideoChoice.kt")
+    if os.path.exists(mvc):
+        check("the video choice is forced to audio-only",
+              "fun pictureWanted(song: Song?, preferMusicOnly: Boolean, watching: String?, "
+              "hiding: String?): Boolean =\n        false" in read(mvc))
+    aph = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/AndroidPlayerHost.kt")
+    if os.path.exists(aph):
+        check("the player host offers no music video",
+              "override val musicVideoSupported: Boolean get() = false" in read(aph))
+    ytr = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/"
+                             "YtMusicRepository.kt")
+    if os.path.exists(ytr):
+        check("no music video version is looked up",
+              "suspend fun resolveVideo(song: Song): Song? { return null }" in read(ytr))
+
+    # the animated cover is a looping video: off, and its cache never opened
+    if os.path.exists(aset):
+        check("animated canvas stays off",
+              "val animatedCanvas = MutableStateFlow(false)" in aset
+              and "getBoolean(KEY_ANIMATED_CANVAS, true)" not in aset
+              and "fun setAnimatedCanvas(value: Boolean) {\n"
+                  "        // Off for good: the cover's clip is a video, fetched and decoded "
+                  "per track.\n"
+                  "        animatedCanvas.value = false" in aset)
+    cc = os.path.join(root, "app/src/main/java/com/music/laya/data/canvas/CanvasCache.kt")
+    if os.path.exists(cc):
+        t = read(cc)
+        check("the canvas cache is never opened",
+              "fun init(context: Context) {  }" in t
+              and "SimpleCache(" not in t.split("fun init(")[1][:120]
+              and "if (!::cache.isInitialized) upstream" in t)
+    if os.path.exists(la_app):
+        t = read(la_app)
+        check("launch does not open the canvas cache", "CanvasCache.init(" not in t)
+        check("launch does not wait on the startup thread",
+              "backgroundInit.join()" not in t)
+
+    # read-ahead still fetches the next track's opening, not the whole file
+    ac = os.path.join(root, "app/src/main/java/com/music/laya/playback/AudioCache.kt")
+    if os.path.exists(ac):
+        t = read(ac)
+        check("read-ahead fetches no whole track",
+              "fetchWhole(next)" not in t and "fetch(next, 0, PRELOAD_BYTES)" in t)
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -2272,7 +2470,7 @@ def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
                neutralise_launch_work, strip_music_recognition, strip_cast_and_wear,
                strip_ui_entry_points,
-               neutralise_feature_objects, strip_onnx_runtime,
+               neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
