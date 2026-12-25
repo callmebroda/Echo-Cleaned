@@ -830,6 +830,15 @@ def strip_ui_entry_points(root):
     write(p, s)
     log("ui", "Listen Together route, page, player callback and settings callback removed")
 
+    # The callback argument is gone from the call above, so the parameter gets a
+    # default instead of being required.
+    p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/player/NowPlayingScreen.kt")
+    if os.path.exists(p):
+        t = read(p)
+        t = sub_once(t, r"\n    onListenTogether: \(\) -> Unit,", "\n    onListenTogether: () -> Unit = {},",
+                     "NowPlayingScreen onListenTogether default")
+        write(p, t)
+
     # The settings rows.
     p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
     s = read(p)
