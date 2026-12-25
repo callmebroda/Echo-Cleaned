@@ -2414,7 +2414,7 @@ def verify(root):
               "suspend fun resolveVideo(song: Song): Song? { return null }" in read(ytr))
 
     # the animated cover is a looping video: off, and its cache never opened
-    if os.path.exists(aset):
+    if aset:
         check("animated canvas stays off",
               "val animatedCanvas = MutableStateFlow(false)" in aset
               and "getBoolean(KEY_ANIMATED_CANVAS, true)" not in aset
