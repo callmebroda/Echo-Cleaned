@@ -192,6 +192,75 @@ def _drop_decl(s, signature, what):
     return s[:start] + s[end:]
 
 
+def _decl_end(s, i, signature, start):
+    """Where the declaration whose signature starts at [i] ends.
+
+    Scanned from the start of the declaration so that a multi-line parameter
+    list balances. A brace body ends at its closing brace; an expression body
+    (`= …`) ends at the first newline at depth zero that is followed by a line
+    no deeper than the declaration itself — which is where the next member
+    starts.
+    """
+    decl_indent = len(signature) - len(signature.lstrip(" \t"))
+    depth, p, n = 0, i, len(s)
+    while p < n:
+        c = s[p]
+        if c in "\"'":
+            p = _skip_literal(s, p)
+            continue
+        if s.startswith("//", p):
+            q = s.find("\n", p)
+            p = n if q < 0 else q
+            continue
+        if s.startswith("/*", p):
+            q = s.find("*/", p)
+            p = n if q < 0 else q + 2
+            continue
+        if c in "({[":
+            depth += 1
+        elif c in ")}]":
+            depth -= 1
+        elif c == "\n" and depth <= 0:
+            q = p + 1
+            while q < n and s[q] in " \t\r":
+                q += 1
+            if q >= n:
+                return n
+            if s[q] == "\n":
+                p += 1
+                continue
+            if q - (s.rfind("\n", 0, q) + 1) <= decl_indent:
+                return p
+        p += 1
+    return n
+
+
+def _swap_decl(s, signature, replacement, what):
+    """Replace one whole declaration (with its KDoc and annotations)."""
+    i = s.find(signature)
+    if i < 0:
+        raise RuleError(f"{what}: not found: {signature!r}")
+    if s.count(signature) != 1:
+        raise RuleError(f"{what}: matched {s.count(signature)} times")
+    start = s.rfind("\n", 0, i) + 1
+    while start > 0:
+        prev = s.rfind("\n", 0, start - 1) + 1
+        line = s[prev:start].strip()
+        if line.startswith("*/"):
+            start = s.rfind("\n", 0, s.rfind("/*", 0, start)) + 1
+            continue
+        if line.startswith("@") or line.startswith("//"):
+            start = prev
+            continue
+        break
+    end = _decl_end(s, i, signature, start)
+    if s[end:end + 1] == "\n":
+        end += 1
+    if replacement and not replacement.endswith("\n"):
+        replacement += "\n"
+    return s[:start] + replacement + s[end:]
+
+
 def _blank_body(s, signature, body, what):
     """Replace the body of one function with `body`."""
     i = s.find(signature)
@@ -732,7 +801,7 @@ def strip_onnx_runtime(root):
     s = _drop_decl(s, "    private fun session(): OrtSession? {", "BeatTracker.session")
     s = _drop_decl(s, "    private fun open(path: String, threads: Int, level: OrtSession.SessionOptions.OptLevel): OrtSession {",
                    "BeatTracker.open")
-    s = _drop_decl(s, "    private fun infer(\n        session: OrtSession,", "BeatTracker.infer")
+    s = _swap_decl(s, "    private fun infer(\n        session: OrtSession,", "", "BeatTracker.infer")
     s = _drop_text(s, (
         "    @Volatile private var session: OrtSession? = null\n"
         "    @Volatile private var sessionThreads = 0\n"
@@ -752,15 +821,17 @@ def strip_onnx_runtime(root):
     s = _drop_decl(s, "    private fun session(): OrtSession? {", "VocalTracker.session")
     s = _drop_decl(s, "    private fun open(path: String, threads: Int, level: OrtSession.SessionOptions.OptLevel): OrtSession {",
                    "VocalTracker.open")
-    s = _drop_decl(s, "    private fun <T> infer(", "VocalTracker.infer")
+    s = _swap_decl(s, "    private fun <T> infer(", "", "VocalTracker.infer")
     s = _drop_text(s, (
         "    @Volatile private var session: OrtSession? = null\n"
         "    @Volatile private var sessionThreads = 0\n"
         "    private val lock = Any()\n\n"), "VocalTracker session fields")
-    s = _blank_body(s, "    fun track(left: FloatArray, right: FloatArray, rate: Double): FloatArray? =",
-                    "null", "VocalTracker.track")
-    s = _blank_body(s, "    fun mask(left: FloatArray, right: FloatArray, rate: Double): VocalMask? =",
-                    "null", "VocalTracker.mask")
+    s = _swap_decl(s, "    fun track(left: FloatArray, right: FloatArray, rate: Double): FloatArray? =",
+                   "    fun track(left: FloatArray, right: FloatArray, rate: Double): FloatArray? = null",
+                   "VocalTracker.track")
+    s = _swap_decl(s, "    fun mask(left: FloatArray, right: FloatArray, rate: Double): VocalMask? =",
+                   "    fun mask(left: FloatArray, right: FloatArray, rate: Double): VocalMask? = null",
+                   "VocalTracker.mask")
     s = _blank_body(s, "    fun release()", "", "VocalTracker.release")
     write(p, s)
     log("onnx", "VocalTracker inert: track() and mask() answer null")
