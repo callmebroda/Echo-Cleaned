@@ -51,8 +51,10 @@ const SEARCH_TIMEOUT_MS = 6000;
 const SEARCH_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-/** Requests one IP may make a minute before the worker answers 429. */
-const RATE_LIMIT = 60;
+/** Requests one IP may make a minute before the worker answers 429. Set high:
+ *  the passphrase is the gate, and a low ceiling made the app fall back to
+ *  YouTube after a few songs. Cloudflare's own platform limits are the real cap. */
+const RATE_LIMIT = 10000;
 const RATE_WINDOW_MS = 60_000;
 
 /**
