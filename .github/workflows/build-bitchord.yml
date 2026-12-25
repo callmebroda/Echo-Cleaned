@@ -15,6 +15,10 @@ on:
         description: "Upstream tag, branch or SHA (blank = latest main)"
         required: false
         default: ""
+      rebuild:
+        description: "Build the latest upstream version again, as a new build of its release"
+        required: false
+        default: "false"
 
 permissions:
   contents: write
@@ -39,12 +43,9 @@ jobs:
         run: |
           set -e
           if [ "${{ github.event_name }}" = "push" ]; then
-            # our own tag names the release; the source comes from upstream's main
-            if gh release view "${{ github.ref_name }}" > /dev/null 2>&1; then
-              echo "already published: ${{ github.ref_name }}"
-              echo "build=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
+            # our own tag names the release; the source comes from upstream's main.
+            # Pushing the tag again adds a build to that release; the one already
+            # published stays up.
             echo "build=true" >> "$GITHUB_OUTPUT"
             echo "ref=" >> "$GITHUB_OUTPUT"
             echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
@@ -62,7 +63,7 @@ jobs:
           if [ -z "$TAG" ]; then echo "no upstream release found"; exit 1; fi
           VER="${TAG#v}"
           REL="bitchord-v$VER"
-          if gh release view "$REL" > /dev/null 2>&1; then
+          if gh release view "$REL" > /dev/null 2>&1 && [ "${{ inputs.rebuild }}" != "true" ]; then
             echo "upstream $TAG already built as $REL"
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
@@ -148,15 +149,44 @@ jobs:
           set -e
           TAG="${{ needs.check.outputs.tag }}"
           APK=$(find "$UPSTREAM_DIR/app/build/outputs/apk" -name "*.apk" | head -1)
-          OUT="bitchord-cleaned-${TAG}-arm64.apk"
+
+          # Builds coexist. The first build of a tag keeps the plain name; a later
+          # build of the same tag is numbered and the earlier APK stays up.
+          N=$(gh release view "$TAG" --json assets \
+                --jq '[.assets[].name | select(startswith("bitchord-cleaned-"))] | length' 2>/dev/null || echo 0)
+          N=$((N + 1))
+          if [ "$N" = "1" ]; then
+            OUT="bitchord-cleaned-${TAG}-arm64.apk"
+          else
+            OUT="bitchord-cleaned-${TAG}-arm64-b${N}.apk"
+          fi
           cp "$APK" "$OUT"
-          gh release view "$TAG" > /dev/null 2>&1 || \
-            VER="${TAG##*-v}"
-            REF="${{ needs.check.outputs.ref }}"
-            [ -n "$REF" ] || REF="main"
-            gh release create "$TAG" --title "BitChord Cleaned ${VER}" \
-              --notes "Built from upstream ${REF}."
-          gh release upload "$TAG" "$OUT" --clobber
+
+          # Short changelog: the commits since this app's previous release.
+          SINCE=$(gh api "repos/${{ github.repository }}/releases" \
+            --jq '[.[] | select(.tag_name | startswith("bitchord-v"))][0].created_at // empty' 2>/dev/null || true)
+          CHANGES=""
+          if [ -n "$SINCE" ]; then
+            CHANGES=$(gh api "repos/${{ github.repository }}/commits?since=${SINCE}&per_page=50" \
+              --jq '.[].commit.message | split("\n")[0]' 2>/dev/null | sed 's/^/- /' | head -20 || true)
+          fi
+          REF="${{ needs.check.outputs.ref }}"
+          [ -n "$REF" ] || REF="main"
+          VER="${TAG##*-v}"
+          SECTION="Built from upstream ${REF}.
+
+          Build ${N} · $(date -u +%Y-%m-%d)
+          ${CHANGES:-No pipeline changes since the previous build.}"
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            BODY=$(gh release view "$TAG" --json body --jq .body)
+            gh release edit "$TAG" --notes "${SECTION}
+
+          ${BODY}"
+          else
+            gh release create "$TAG" --title "BitChord Cleaned ${VER}" --notes "$SECTION"
+          fi
+          gh release upload "$TAG" "$OUT"
           gh release edit "$TAG" --draft=false > /dev/null 2>&1 || true
 
       - name: Upload the strip report
