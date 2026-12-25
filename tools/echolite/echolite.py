@@ -709,6 +709,18 @@ def strip_update_check(root):
         if k:
             write(p, s)
             log("updates", "settings screen no longer fetches release notes")
+        elif "releases/latest" in s:
+            # newer upstream: the notes fetch moved into
+            #   val fetchedNotes = withContext(...) { ... URL(...).openConnection() ... }
+            # Replace the whole expression so the request never happens.
+            at = s.find("releases/latest")
+            start = s.rfind("val fetchedNotes =", 0, at)
+            if start < 0:
+                raise RuleError("update check: UpdateSettings release-notes fetch anchor not found")
+            end = match_brace(s, s.index("{", start)) + 1
+            s = s[:start] + "val fetchedNotes: String? = null" + s[end:]
+            write(p, s)
+            log("updates", "settings screen no longer fetches release notes")
 
 
 def strip_cjk_romanizer(root):
