@@ -19,7 +19,11 @@ python3 layalite.py verify --dest ./x
 | `modules` | `:tv`, `:wearos`, `:desktopApp`, `:desktopUi` dropped from the build — phone APK only |
 | `gradle` | single variant, `arm64-v8a` only, `applicationId` set, release signed with the debug key |
 | `abi` | non-arm64 `jniLibs` deleted |
-| `res` | non-English `values-*` removed; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
+| `res` | non-English `values-*` removed, in `res` and in the Compose resources; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
+| `recognition` | music recognition removed: Shazam package, screen, tile, launcher shortcut, routes, manifest components |
+| `ui` | Listen Together and Best Part routes, settings rows and player entries removed |
+| `aifilter`/`models`/`karaoke`/`together`/`bestpart` | the feature objects are inert: no network, no model downloads, no party sockets, no most-replayed fetch |
+| `launch` | no network or model work at launch |
 | `images` | PNGs over 100 KB re-encoded as WebP |
 | `fonts` | variable axes pinned except weight, glyphs subset to Latin |
 | `ci` | `build-laya.yml`, triggered by `laya-v*` tags or manually |

@@ -526,6 +526,499 @@ def strip_ai_stack(root):
             log("ai", f"deleted {rel.split('/')[-1]}")
 
 
+# --------------------------------------------------------------------------
+# v3 rules: music recognition, UI entry points of the stripped features,
+# the AI blocklist on the play path, Compose resource locales
+# --------------------------------------------------------------------------
+
+
+def _drop_lines(s, needle, what, count=1):
+    """Delete every line holding `needle`, asserting how many there were."""
+    lines = s.splitlines(keepends=True)
+    keep = [l for l in lines if needle not in l]
+    gone = len(lines) - len(keep)
+    if gone != count:
+        raise RuleError(f"{what}: expected {count} line(s) with {needle!r}, found {gone}")
+    return "".join(keep)
+
+
+def _drop_text(s, text, what):
+    """Delete one exact block of text; it has to appear exactly once."""
+    n = s.count(text)
+    if n != 1:
+        raise RuleError(f"{what}: anchor matched {n} times")
+    return s.replace(text, "", 1)
+
+
+def _swap_text(s, text, repl, what):
+    n = s.count(text)
+    if n != 1:
+        raise RuleError(f"{what}: anchor matched {n} times")
+    return s.replace(text, repl, 1)
+
+
+def _drop_decl(s, signature, what):
+    """Delete one declaration with its KDoc/annotations and its body."""
+    i = s.find(signature)
+    if i < 0:
+        raise RuleError(f"{what}: not found: {signature!r}")
+    if s.count(signature) != 1:
+        raise RuleError(f"{what}: matched {s.count(signature)} times")
+    start = s.rfind("\n", 0, i) + 1
+    while start > 0:
+        prev = s.rfind("\n", 0, start - 1) + 1
+        line = s[prev:start].strip()
+        if line.startswith("*/"):
+            start = s.rfind("\n", 0, s.rfind("/*", 0, start)) + 1
+            continue
+        if line.startswith("@") or line.startswith("//"):
+            start = prev
+            continue
+        break
+    brace = s.index("{", i)
+    end = match_brace(s, brace) + 1
+    if s[end:end + 1] == "\n":
+        end += 1
+    return s[:start] + s[end:]
+
+
+def _blank_body(s, signature, body, what):
+    """Replace the body of one function with `body`.
+
+    `signature` is the exact text of the declaration up to its opening brace,
+    or — for an expression body — up to and including the '='.
+    """
+    i = s.find(signature)
+    if i < 0:
+        raise RuleError(f"{what}: signature not found: {signature!r}")
+    if s.count(signature) != 1:
+        raise RuleError(f"{what}: signature matched {s.count(signature)} times")
+    j = i + len(signature)
+    if signature.rstrip().endswith("="):
+        nl = s.find("\n", j)
+        nl = len(s) if nl < 0 else nl
+        if "{" in s[j:nl]:
+            end = match_brace(s, s.index("{", j)) + 1
+        else:
+            end = nl
+        return s[:i] + signature + " " + body + s[end:]
+    brace = s.index("{", j)
+    close = match_brace(s, brace)
+    return s[:i] + signature + " { " + body + " }" + s[close + 1:]
+
+
+def strip_music_recognition(root):
+    """Remove music recognition: the Shazam package, its screen, its tile, its routes.
+
+    Nothing the player needs is touched. The playback source type stays (a queue
+    entry can still say where a track came from); only the page behind it goes.
+    The watch bridge stays too — it keeps playback and the queue — with its
+    recognition side dropped.
+    """
+    for rel in (
+        "shared/src/commonMain/kotlin/com/music/laya/data/recognition",
+        "shared/src/androidMain/kotlin/com/music/laya/data/recognition",
+        "shared/src/jvmMain/kotlin/com/music/laya/data/recognition",
+        "shared/src/jvmTest/kotlin/com/music/laya/data/recognition",
+        "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/RecognitionScreen.kt",
+        "app/src/main/java/com/music/laya/recognition",
+        "app/src/main/res/drawable/ic_shortcut_recognize.xml",
+        "app/src/main/res/drawable/ic_shortcut_recognize_foreground.xml",
+    ):
+        if delete_path(root, rel):
+            log("recognition", f"deleted {rel.split('/')[-1]}")
+    log("recognition", "Shazam client, signature generator, microphone capture and screen deleted")
+
+    # The route itself.
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/navigation/AppNavigator.kt")
+    s = read(p)
+    s = _drop_lines(s, "data object Recognize : AppRoute", "AppRoute.Recognize")
+    write(p, s)
+
+    # MainActivity: the deep link, the notification/tile hook, the page, the two buttons.
+    p = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    s = read(p)
+    s = _drop_lines(s, "com.music.laya.recognition.RecognitionLink.consume(intent)",
+                    "RecognitionLink.consume", count=2)
+    s = _drop_text(s, (
+        "    // A recognition notification, or the tile asking for the microphone.\n"
+        "    val openRecognitionRequested by com.music.laya.recognition.RecognitionLink.pending"
+        ".collectAsStateWithLifecycle()\n"
+        "    LaunchedEffect(openRecognitionRequested) {\n"
+        "        if (openRecognitionRequested) {\n"
+        "            dismissPlayer()\n"
+        "            navigator.push(AppRoute.Recognize)\n"
+        "            com.music.laya.recognition.RecognitionLink.handled()\n"
+        "        }\n"
+        "    }\n"), "openRecognitionRequested block")
+    s = _drop_lines(s, "val recognitionLabel = stringResource(R.string.recognize_title)",
+                    "recognitionLabel")
+    s = _drop_lines(s, "val startListening: () -> Unit = { com.music.laya.recognition.listen(",
+                    "startListening")
+    s = _swap_text(s, "PlaybackSourceType.RECOGNITION -> navigator.push(AppRoute.Recognize)",
+                   "PlaybackSourceType.RECOGNITION -> Unit", "PlaybackSourceType.RECOGNITION")
+    s = _drop_text(s, (
+        "                            } else if (pageRoute == AppRoute.Recognize) {\n"
+        "                                com.music.laya.ui.screens.RecognitionScreen(\n"
+        "                                    onListen = startListening,\n"
+        "                                    onPlay = { song ->\n"
+        "                                        playRadio(song, QueueSource(recognitionLabel, "
+        "PlaybackSourceType.RECOGNITION, song.videoId))\n"
+        "                                    },\n"
+        "                                    contentPadding = listPadding,\n"
+        "                                    shortcut = com.music.laya.ui.screens.RecognitionShortcut"
+        ".QUICK_SETTINGS\n"
+        "                                        .takeIf { com.music.laya.recognition.canOfferTile },\n"
+        "                                    onAddShortcut = { com.music.laya.recognition.offerTile"
+        "(context) },\n"
+        "                                )\n"), "RecognitionScreen page branch")
+    s = _drop_lines(s, "AppRoute.Recognize -> recognitionLabel", "recognize page title")
+    s = _drop_text(s, (
+        "                                    IconButton(onClick = { navigator.push(AppRoute"
+        ".Recognize) }) {\n"
+        "                                        Icon(\n"
+        "                                            com.music.laya.ui.screens.RecognitionIcon,\n"
+        "                                            contentDescription = recognitionLabel,\n"
+        "                                            tint = MaterialTheme.colorScheme"
+        ".onSurfaceVariant,\n"
+        "                                        )\n"
+        "                                    }\n"), "search-bar recognition button")
+    write(p, s)
+    log("recognition", "route, page, search-bar button, notification hook and deep link removed")
+
+    # The watch bridge keeps playback and the queue; its recognition half goes.
+    p = os.path.join(root, "app/src/main/java/com/music/laya/wear/WearBridge.kt")
+    s = read(p)
+    for imp in (
+        "import com.music.laya.data.recognition.MusicRecognizer",
+        "import com.music.laya.data.recognition.RECOGNITION_SAMPLE_RATE",
+        "import com.music.laya.data.recognition.RecognitionHistory",
+        "import com.music.laya.data.recognition.RecognitionState",
+        "import com.music.laya.data.recognition.findOnLaya",
+    ):
+        s = _drop_lines(s, imp, imp)
+    s = drop_block(s, r"P\.CMD_PLAY_RECOGNIZED ->\s*\{", "watch play-recognized command")
+    s = drop_block(s, r"if \(channel\.path == P\.PATH_RECOGNIZE\)\s*\{",
+                   "watch recognition channel")
+    s = _drop_decl(s, "internal object WatchRecognition {", "WatchRecognition")
+    write(p, s)
+    log("recognition", "watch bridge: recognition object, its channel and its command removed")
+
+    # The launcher shortcut that pointed at it.
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+    s = _drop_lines(s, "import com.music.laya.recognition.recognizeShortcutIntents",
+                    "recognizeShortcutIntents import")
+    s = _swap_text(s, (
+        "     * The launcher's long-press entries — Search, as Spotify has, and Recognize\n"
+        "     * music, as Shazam has. Dynamic rather than a static shortcuts.xml because\n"),
+        ("     * The launcher's long-press entries — Search, as Spotify has. Dynamic\n"
+         "     * rather than a static shortcuts.xml because\n"), "registerShortcuts doc comment")
+    s = _drop_text(s, (
+        "        val recognize = ShortcutInfoCompat.Builder(this, SHORTCUT_RECOGNIZE)\n"
+        "            .setShortLabel(getString(R.string.recognize_title))\n"
+        "            .setIcon(IconCompat.createWithResource(this, R.drawable"
+        ".ic_shortcut_recognize))\n"
+        "            .setIntents(recognizeShortcutIntents(this))\n"
+        "            .setRank(3)\n"
+        "            .build()\n"), "recognize shortcut builder")
+    s = _drop_lines(s, "ShortcutManagerCompat.pushDynamicShortcut(this, recognize)",
+                    "recognize shortcut push")
+    s = _drop_lines(s, 'private const val SHORTCUT_RECOGNIZE = "recognize"', "SHORTCUT_RECOGNIZE")
+    write(p, s)
+    log("recognition", "launcher Recognize shortcut removed (the uncalled registerShortcuts stays)")
+
+    # The manifest components: microphone service, tile, translucent activity.
+    p = os.path.join(root, "app/src/main/AndroidManifest.xml")
+    s = read(p)
+    s = _drop_text(s, (
+        "        <!-- Music recognition: the Quick Settings tile, the invisible activity it opens\n"
+        "             (a microphone service may only start from the foreground), and the service\n"
+        "             that holds the microphone for one session. -->\n"
+        "        <service\n"
+        '            android:name=".recognition.RecognitionService"\n'
+        '            android:exported="false"\n'
+        '            android:foregroundServiceType="microphone" />\n'
+        "        <service\n"
+        '            android:name=".recognition.RecognitionTileService"\n'
+        '            android:exported="true"\n'
+        '            android:icon="@drawable/ic_notification_logo"\n'
+        '            android:label="@string/recognize_title"\n'
+        '            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">\n'
+        "            <intent-filter>\n"
+        '                <action android:name="android.service.quicksettings.action.QS_TILE" />\n'
+        "            </intent-filter>\n"
+        "        </service>\n"), "recognition service + tile")
+    s = _drop_text(s, (
+        "        <activity\n"
+        '            android:name=".recognition.RecognizeActivity"\n'
+        '            android:exported="false"\n'
+        '            android:excludeFromRecents="true"\n'
+        '            android:showWhenLocked="true"\n'
+        '            android:taskAffinity=""\n'
+        '            android:theme="@android:style/Theme.Translucent.NoTitleBar" />\n'
+        "\n"), "RecognizeActivity")
+    s = _drop_text(s, (
+        "            <!-- Long-pressing the recognition tile opens the recognized songs, not App "
+        "info. -->\n"
+        "            <intent-filter>\n"
+        '                <action android:name="android.service.quicksettings.action'
+        '.QS_TILE_PREFERENCES" />\n'
+        "            </intent-filter>\n"
+        "\n"), "QS_TILE_PREFERENCES filter")
+    s = _drop_text(s, (
+        "            <!-- Music recognition: the watch's microphone, named here "
+        "(WatchRecognition). -->\n"
+        "            <intent-filter>\n"
+        '                <action android:name="com.google.android.gms.wearable.CHANNEL_EVENT" />\n'
+        "                <data\n"
+        '                    android:host="*"\n'
+        '                    android:pathPrefix="/laya/recognize"\n'
+        '                    android:scheme="wear" />\n'
+        "            </intent-filter>\n"), "watch recognition channel filter")
+    write(p, s)
+    log("recognition", "manifest: microphone service, tile, translucent activity and both "
+                       "intent-filters removed")
+
+
+def strip_ui_entry_points(root):
+    """Take the stripped features out of the UI: routes, settings rows, player menus.
+
+    Listen Together and Best Part keep their packages and their call sites; what
+    goes is everything a listener could tap to reach them.
+    """
+    # The Listen Together route.
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/navigation/AppNavigator.kt")
+    s = read(p)
+    s = _drop_lines(s, "data object ListenTogether : AppRoute", "AppRoute.ListenTogether")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    s = read(p)
+    s = _drop_lines(s, "import com.music.laya.ui.screens.ListenTogetherScreen",
+                    "ListenTogetherScreen import")
+    s = _drop_lines(s, "AppRoute.ListenTogether -> stringResource(R.string.listen_together)",
+                    "listen together page title")
+    s = drop_block(s, r"if \(route == AppRoute\.ListenTogether\)\s*\{",
+                   "listen together top-bar actions")
+    # the page itself
+    i = s.find("} else if (pageRoute == AppRoute.ListenTogether) {")
+    if i < 0:
+        raise RuleError("listen together page branch not found")
+    brace = s.index("{", i)
+    end = match_brace(s, brace) + 1
+    if s[end:end + 1] == "\n":
+        end += 1
+    # keep the leading '}': it closes the branch before this one
+    s = s[:i + 1] + s[end:]
+    # the two places that navigated there
+    s = _drop_text(s, (
+        "            onListenTogether = {\n"
+        "                // The player is a sheet over the page, so it has to come down\n"
+        "                // for the page to be read at all.\n"
+        "                dismissPlayer()\n"
+        "                navigator.pushAll(AppRoute.Settings, AppRoute.ListenTogether)\n"
+        "            },\n"), "player onListenTogether callback")
+    s = _drop_lines(s, "onListenTogether = { navigator.push(AppRoute.ListenTogether) },",
+                    "settings onListenTogether callback")
+    s = s.replace("navigator.reset(AppRoute.Settings, AppRoute.ListenTogether)",
+                  "navigator.reset(AppRoute.Settings)")
+    s = s.replace("navigator.pushAll(AppRoute.Settings, AppRoute.ListenTogether)",
+                  "navigator.pushAll(AppRoute.Settings)")
+    if "AppRoute.ListenTogether" in s:
+        raise RuleError("AppRoute.ListenTogether still referenced in MainActivity.kt")
+    write(p, s)
+    log("ui", "Listen Together route, page, player callback and settings callback removed")
+
+    # The settings rows.
+    p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
+    s = read(p)
+    s = drop_block(s, r"if \(onListenTogether != null\)\s*\{", "listen together settings row")
+    s = _drop_lines(s, "val bestPart by AppSettings.showBestPart.collectAsStateWithLifecycle()",
+                    "bestPart state")
+    s = _drop_text(s, (
+        '            val bestPartTitle = stringResource(Res.string.show_best_part)\n'
+        '            row(bestPartTitle, "best part", "chorus", "skip", "replayed", "highlight") {\n'
+        "                SettingsRow(\n"
+        "                    icon = Icons.Rounded.MusicNote,\n"
+        "                    title = bestPartTitle,\n"
+        "                    subtitle = stringResource(Res.string.show_best_part_subtitle),\n"
+        "                    trailing = {\n"
+        "                        Switch(\n"
+        "                            checked = bestPart,\n"
+        "                            onCheckedChange = AppSettings::setShowBestPart,\n"
+        "                            colors = SwitchDefaults.colors(\n"
+        "                                checkedTrackColor = MaterialTheme.colorScheme.primary,\n"
+        "                                checkedBorderColor = MaterialTheme.colorScheme.primary,\n"
+        "                            ),\n"
+        "                        )\n"
+        "                    },\n"
+        "                    onClick = { AppSettings.setShowBestPart(!bestPart) },\n"
+        "                )\n"
+        "            }\n"), "best part settings row")
+    write(p, s)
+    log("ui", "Listen Together and Best Part settings rows removed")
+
+    # Best Part is off for good: the switch that turned it on is gone, and so is
+    # the stored value. The pill never appears, so nothing asks YouTube for a
+    # most-replayed curve on the play path.
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/AppSettings.kt")
+    s = read(p)
+    s = _swap_text(s, "showBestPart.value = prefs.getBoolean(KEY_BEST_PART, false)",
+                   "showBestPart.value = false", "showBestPart load")
+    s = _swap_text(s, "showBestPart.value = value", "showBestPart.value = false",
+                   "showBestPart setter")
+    write(p, s)
+    log("ui", "Best Part forced off: no most-replayed fetch on the play path")
+
+
+def neutralise_feature_objects(root):
+    """Make each stripped feature inert where it lives, not at its call sites.
+
+    The launch calls were already taken out. What is left is the objects
+    themselves: the AI blocklist on the radio and queue paths, the Automix and
+    karaoke model downloads, Listen Together's party sockets, and Best Part's
+    most-replayed fetch. Each one now answers at once and does no work, so a
+    caller anywhere — a settings switch, the player, a deep link — gets the
+    "nothing to do" answer instead of a network round trip.
+    """
+    # ── the AI blocklist ────────────────────────────────────────────────
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt")
+    s = read(p)
+    s = _swap_text(s, "val hide = MutableStateFlow(true)", "val hide = MutableStateFlow(false)",
+                   "AiSongs.hide default")
+    s = _blank_body(s, "    suspend fun <T> keep(items: List<T>, waitMs: Long = KEEP_WAIT_MS, "
+                       "videoId: (T) -> String?): List<T>",
+                    "return items", "AiSongs.keep")
+    s = _blank_body(s, "    fun request(videoIds: Collection<String>)", "return", "AiSongs.request")
+    s = _blank_body(s, "    suspend fun check(videoIds: Collection<String>)", "", "AiSongs.check")
+    s = _blank_body(s, "    private suspend fun load() =", "Unit", "AiSongs.load")
+    s = _blank_body(s, "    private fun refreshFlagged()", "", "AiSongs.refreshFlagged")
+    write(p, s)
+    log("aifilter", "AiSongs inert: keep() returns its items, request/check/load/refreshFlagged "
+                    "do nothing, hide is off, nothing is flagged")
+
+    # ── the Automix and karaoke model downloads ─────────────────────────
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/playback/ModelDownloads.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    fun install(directory: Path, automixModels: List<Model>, automixOn: Flow<Boolean>) {\n"
+        "        synchronized(lock) {\n"
+        "            if (this.directory != null) return\n"
+        "            this.directory = directory\n"
+        "            automix = Pack(automixModels)\n"
+        "        }\n"
+        "        FileSystem.SYSTEM.createDirectories(directory)\n"
+        "        refresh(automix)\n"
+        "        refresh(karaoke)\n"
+        "        scope.launch { automixOn.collect { if (it) download(automix) } }\n"
+        "        scope.launch { Karaoke.enabled.collect { if (it) download(karaoke) } }\n"
+        "    }\n"), (
+        "    fun install(directory: Path, automixModels: List<Model>, automixOn: Flow<Boolean>) {\n"
+        "        // Where the models would live, and which ones Automix asks for. Nothing is\n"
+        "        // created, read or fetched: this build downloads no models.\n"
+        "        synchronized(lock) {\n"
+        "            if (this.directory != null) return\n"
+        "            this.directory = directory\n"
+        "            automix = Pack(automixModels)\n"
+        "        }\n"
+        "    }\n"), "ModelDownloads.install")
+    s = _blank_body(s, "    fun download(pack: Pack)", "return", "ModelDownloads.download")
+    s = _drop_decl(s, "    private suspend fun fetchMissing(pack: Pack)", "ModelDownloads.fetchMissing")
+    s = _drop_decl(s, "    private suspend fun fetch(model: Model, progress: (Long) -> Unit)",
+                   "ModelDownloads.fetch")
+    s = _drop_decl(s, "    private suspend fun fetch(model: Model, source: String, progress: (Long) -> Unit)",
+                   "ModelDownloads.fetch(source)")
+    # the HTTP client went with the fetch
+    for imp in ("import io.ktor.client.request.prepareGet",
+                "import io.ktor.client.statement.bodyAsChannel",
+                "import io.ktor.http.isSuccess",
+                "import io.ktor.utils.io.readAvailable",
+                "import com.music.laya.platform.ktorClient"):
+        s = _drop_lines(s, imp, imp)
+    write(p, s)
+    log("models", "ModelDownloads inert: install() only records where models would be, download() "
+                  "and the HTTP fetch are gone")
+
+    # ── karaoke's stems ─────────────────────────────────────────────────
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/playback/karaoke/KaraokeStems.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    fun install(directory: Path) {\n"
+        "        FileSystem.SYSTEM.createDirectories(directory)\n"
+        "        FileSystem.SYSTEM.listOrNull(directory)?.forEach { runCatching { "
+        "FileSystem.SYSTEM.delete(it) } }\n"
+        "        this.directory = directory\n"
+        "    }\n"), (
+        "    fun install(directory: Path) {\n"
+        "        // No cache directory is made or wiped: no stems are produced in this build.\n"
+        "        this.directory = directory\n"
+        "    }\n"), "KaraokeStems.install")
+    s = _blank_body(s, "    fun retainOnly(track: String?)", "", "KaraokeStems.retainOnly")
+    s = _blank_body(s, "    fun wake()", "", "KaraokeStems.wake")
+    write(p, s)
+    log("karaoke", "KaraokeStems inert: install() only records the path, retainOnly() and wake() "
+                   "do nothing")
+
+    # ── Listen Together ─────────────────────────────────────────────────
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/listentogether/"
+                           "ListenTogether.kt")
+    s = read(p)
+    s = _blank_body(s, "    private fun startHealthMonitor()", "", "ListenTogether.startHealthMonitor")
+    s = _blank_body(s, "    fun refreshServerHealth(showChecking: Boolean = false)", "",
+                    "ListenTogether.refreshServerHealth")
+    s = _blank_body(s, "    fun onNetworkAvailable()", "", "ListenTogether.onNetworkAvailable")
+    s = _blank_body(s, "    fun onForeground()", "", "ListenTogether.onForeground")
+    s = _blank_body(s, "    private fun connect()", "", "ListenTogether.connect")
+    s = _blank_body(s, "    suspend fun createParty(nickname: String = nickname(), "
+                       "maxMembers: Int = 5): Result<String> =",
+                    'Result.failure(IllegalStateException("Listen Together is off in this build"))',
+                    "ListenTogether.createParty")
+    s = _blank_body(s, "    suspend fun joinParty(code: String, nickname: String = nickname()): "
+                       "Result<String> =",
+                    'Result.failure(IllegalStateException("Listen Together is off in this build"))',
+                    "ListenTogether.joinParty")
+    s = _blank_body(s, "    suspend fun leaveParty() =", "Unit", "ListenTogether.leaveParty")
+    write(p, s)
+    log("together", "ListenTogether inert: init still sets the host, but every party entry point "
+                    "answers without connecting and the health probe and socket loop do nothing")
+
+    # ── Best Part ───────────────────────────────────────────────────────
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/bestpart/BestPart.kt")
+    s = read(p)
+    s = _blank_body(s, "    suspend fun startFor(song: Song, lines: List<LyricLine>? = null): Long?",
+                    "return null", "BestPart.startFor")
+    write(p, s)
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/bestpart/HeatmapStore.kt")
+    s = read(p)
+    s = _blank_body(s, "    suspend fun get(id: String, allowStale: Boolean = false): Entry? =",
+                    "null", "HeatmapStore.get")
+    s = _blank_body(s, "    suspend fun put(id: String, heat: Heatmap?): Unit =", "Unit",
+                    "HeatmapStore.put")
+    write(p, s)
+    log("bestpart", "Best Part inert: no most-replayed fetch on the play path, nothing cached")
+
+
+def strip_compose_locales(root):
+    """Keep only English Compose resources.
+
+    The AGP locale filter covers resources.arsc; a Compose resource set is
+    packaged from its own values-* folders, so those have to go by hand.
+    """
+    base = os.path.join(root, "sharedUi/src/commonMain/composeResources")
+    if not os.path.isdir(base):
+        return
+    removed = []
+    for d in sorted(os.listdir(base)):
+        if d.startswith("values-"):
+            shutil.rmtree(os.path.join(base, d))
+            removed.append(d)
+    if removed:
+        log("res", f"removed {len(removed)} non-English Compose resource dir(s) under sharedUi")
+    else:
+        log("res", "no non-English Compose resource dir left under sharedUi")
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -910,6 +1403,11 @@ def verify(root):
     check("english-only resources", not locales, str(locales[:4]))
     check("no ldpi/mdpi buckets", not buckets, str(buckets[:4]))
 
+    comp = os.path.join(root, "sharedUi/src/commonMain/composeResources")
+    if os.path.isdir(comp):
+        left = sorted(d for d in os.listdir(comp) if d.startswith("values-"))
+        check("no non-English Compose resource dirs", not left, str(left[:4]))
+
     wf = os.path.join(root, ".github/workflows")
     check("build-laya.yml present", os.path.exists(os.path.join(wf, "build-laya.yml")))
 
@@ -969,6 +1467,103 @@ def verify(root):
         check("ListenTogether.init is inert", "startHealthMonitor()" not in t.split("fun init(")[1][:1200]
               and "refreshServerHealth(showChecking = true)" not in t.split("fun init(")[1][:1200])
 
+    # music recognition: the package, the screen, the route and every way in
+    rec_left = []
+    for sub in ("app/src/main", "shared/src/commonMain", "shared/src/androidMain",
+                "shared/src/jvmMain", "shared/src/jvmTest", "sharedUi/src/commonMain",
+                "sharedUi/src/androidMain"):
+        for b, _, fs in os.walk(os.path.join(root, sub)):
+            for f in fs:
+                if not f.endswith(".kt"):
+                    continue
+                t = read(os.path.join(b, f))
+                for sym in ("com.music.laya.data.recognition", "com.music.laya.recognition",
+                            "RecognitionScreen", "AppRoute.Recognize", "MusicRecognizer",
+                            "RecognitionLink", "WatchRecognition", "recognizeShortcutIntents"):
+                    if sym in t:
+                        rec_left.append(f"{f}:{sym}")
+    check("no recognition screen, route or client left", not rec_left, str(rec_left[:5]))
+    check("recognition package deleted",
+          not os.path.isdir(os.path.join(
+              root, "shared/src/commonMain/kotlin/com/music/laya/data/recognition"))
+          and not os.path.isdir(os.path.join(root, "app/src/main/java/com/music/laya/recognition")))
+    man = read(os.path.join(root, "app/src/main/AndroidManifest.xml"))
+    check("manifest has no recognition component", ".recognition." not in man)
+    la_app = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    if os.path.exists(la_app):
+        check("no launcher Recognize shortcut", "recognizeShortcutIntents" not in read(la_app))
+
+    # the stripped features' entry points
+    navr = read(os.path.join(root, "app/src/main/java/com/music/laya/ui/navigation/AppNavigator.kt"))
+    check("no listen together route left", "ListenTogether" not in navr)
+    ssheet = os.path.join(root,
+                          "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
+    if os.path.exists(ssheet):
+        t = read(ssheet)
+        check("no listen together or best part settings row",
+              "onListenTogether != null" not in t and "show_best_part" not in t)
+    aset = read(os.path.join(root,
+                             "shared/src/commonMain/kotlin/com/music/laya/data/settings/AppSettings.kt"))
+    check("best part stays off",
+          "showBestPart.value = value" not in aset and "getBoolean(KEY_BEST_PART" not in aset)
+
+    # the stripped features are inert where they live, not only at the launch call site
+    ai2 = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt")
+    if os.path.exists(ai2):
+        t = read(ai2)
+        check("AiSongs.keep is a pass-through", "): List<T> { return items }" in t)
+        check("AiSongs does no network work",
+              "private suspend fun load() = Unit" in t
+              and "fun request(videoIds: Collection<String>) { return }" in t
+              and "suspend fun check(videoIds: Collection<String>) {  }" in t
+              and "val hide = MutableStateFlow(false)" in t)
+
+    md = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/playback/ModelDownloads.kt")
+    if os.path.exists(md):
+        t = read(md)
+        check("ModelDownloads does no network work",
+              "fun download(pack: Pack) { return }" in t
+              and "prepareGet" not in t and "fetchMissing" not in t
+              and "download(automix)" not in t and "download(karaoke)" not in t)
+
+    ks = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/playback/karaoke/"
+                            "KaraokeStems.kt")
+    if os.path.exists(ks):
+        t = read(ks)
+        check("KaraokeStems install/wake/retainOnly are no-ops",
+              "fun retainOnly(track: String?) {  }" in t
+              and "fun wake() {  }" in t
+              and "listOrNull" not in t.split("fun install(")[1][:200])
+
+    ltp = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/listentogether/"
+                             "ListenTogether.kt")
+    if os.path.exists(ltp):
+        t = read(ltp)
+        check("ListenTogether opens no connection",
+              "private fun connect() {  }" in t
+              and "fun onNetworkAvailable() {  }" in t
+              and "fun refreshServerHealth(showChecking: Boolean = false) {  }" in t
+              and "suspend fun leaveParty() = Unit" in t)
+        check("ListenTogether party entry points do not throw",
+              t.count("Result.failure(IllegalStateException(") == 2
+              and "fun createParty(nickname: String = nickname(), maxMembers: Int = 5): "
+                  "Result<String> = Result.failure" in t
+              and "fun joinParty(code: String, nickname: String = nickname()): "
+                  "Result<String> = Result.failure" in t)
+
+    bp = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/bestpart/BestPart.kt")
+    hs = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/bestpart/"
+                            "HeatmapStore.kt")
+    if os.path.exists(bp) and os.path.exists(hs):
+        t = read(bp)
+        h = read(hs)
+        check("Best Part fetches nothing",
+              "suspend fun startFor(song: Song, lines: List<LyricLine>? = null): Long? { return null }" in t
+              and "webNext" not in t.split("suspend fun startFor")[1][:400])
+        check("HeatmapStore reads and writes nothing",
+              "suspend fun get(id: String, allowStale: Boolean = false): Entry? = null" in h
+              and "suspend fun put(id: String, heat: Heatmap?): Unit = Unit" in h)
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -995,8 +1590,9 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
-               neutralise_launch_work, strip_onnx_runtime,
-               strip_foreign_abis, strip_resources, filter_locales,
+               neutralise_launch_work, strip_music_recognition, strip_ui_entry_points,
+               neutralise_feature_objects, strip_onnx_runtime,
+               strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
 
