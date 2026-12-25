@@ -1207,6 +1207,17 @@ def strip_cold_start_alloc(root):
       it needs is actually held; on a phone that has granted
       `BLUETOOTH_CONNECT` the tracker runs exactly as before.
 
+    A later capture (build 3, with the WebView prewarm gone) still showed the
+    collector thrashing for ~25 s after Displayed, with "Long monitor
+    contention" owned by OkHttp and DefaultDispatcher workers. That is
+    Explore, which `MainViewModel.init` loaded beside Home for a tab nobody
+    had opened: a moods-and-genres browse, then one more full browse response
+    per category to borrow its cover art, four at a time. It now waits for
+    its tab, exactly as BitChord's does. `Downloads.init`, which decodes three
+    JSON blobs whose size follows the download library, moves off the main
+    thread onto a `startup-records` thread that is joined before `onCreate`
+    returns — again BitChord's shape.
+
     The prefetch/read-ahead, the lossless and source probe, and the addon
     sources are deliberately untouched.
     """
@@ -1368,6 +1379,99 @@ def strip_cold_start_alloc(root):
         "class MainViewModel(app: Application) : AndroidViewModel(app) {\n"),
         "MainViewModel tail timing constants")
     write(p, s)
+
+    # ── Explore: its category list and the browses after it wait for the tab ─
+    #
+    # `MainViewModel.init` called `loadExplore()` beside `loadHome()` on every
+    # cold start, for a tab nobody had opened. Explore's first request is a
+    # whole moods-and-genres browse response, and `fetchExplore` then hands the
+    # category list to `loadMoodGenreArtwork`, which fires one more
+    # `Innertube.browse` per category — every one of them a whole response read
+    # and parsed into a `kotlinx.serialization` JSON tree, four at a time
+    # (Semaphore(4)). A moods-and-genres page carries a couple of dozen
+    # categories, so that is a couple of dozen full response trees allocated on
+    # top of Home's own, to the same host, starting the moment the first screen
+    # is up and running for the better part of half a minute: the collector
+    # thrashing after Displayed, the OkHttp threads and DefaultDispatcher
+    # workers contending for the lock while each tree is parsed. BitChord loads
+    # Explore when its tab is first shown and has none of it.
+    #
+    # So: `loadExplore()` is no longer called from `init`. `onExploreShown()`
+    # loads it the first time the tab is opened, and the tab calls it.
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        loadHome()\n"
+        "        loadExplore()\n"), (
+        "        loadHome()\n"
+        "        // Explore waits for its tab (see [onExploreShown]): its category list and\n"
+        "        // the couple of dozen artwork browses that follow it are whole Innertube\n"
+        "        // responses, read and parsed into JSON trees, and firing them at launch put\n"
+        "        // them on top of Home's own request for a page nobody had opened yet.\n"),
+        "MainViewModel init loadExplore")
+    s = _swap_text(s, (
+        "    fun loadExplore() {\n"
+        "        _explore.value = UiState.Loading\n"
+        "        viewModelScope.launch { fetchExplore() }\n"
+        "    }\n"), (
+        "    fun loadExplore() {\n"
+        "        exploreRequested = true\n"
+        "        _explore.value = UiState.Loading\n"
+        "        viewModelScope.launch { fetchExplore() }\n"
+        "    }\n"
+        "\n"
+        "    private var exploreRequested = false\n"
+        "\n"
+        "    /** Call when the Explore tab becomes visible; loads it the first time. */\n"
+        "    fun onExploreShown() {\n"
+        "        if (!exploreRequested) loadExplore()\n"
+        "    }\n"),
+        "MainViewModel.onExploreShown")
+    write(p, s)
+    log("alloc", "Explore no longer loads at launch: its category list and the per-category "
+                 "artwork browses wait until the Explore tab is first opened")
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        if (currentFeed == MainViewModel.Feed.HOME) viewModel.onHomeShown()\n"), (
+        "        if (currentFeed == MainViewModel.Feed.HOME) viewModel.onHomeShown()\n"
+        "        // Explore loads the first time its tab is opened, not at launch beside Home.\n"
+        "        if (currentFeed == MainViewModel.Feed.EXPLORE) viewModel.onExploreShown()\n"),
+        "MainActivity Explore tab hook")
+    write(p, s)
+    log("alloc", "the Explore tab asks for its own first load")
+
+    # ── the download record: decoded off the main thread ─────────────────
+    #
+    # `Downloads.init` decodes three JSON blobs out of SharedPreferences — the
+    # saved tracks, their metadata and the saved collections — whose size
+    # follows the size of the listener's download library. It ran between
+    # process start and the first frame on the main thread. It moves to its own
+    # thread and is joined before `onCreate` returns, so nothing after startup
+    # (the song menu, the read-ahead's "already on disk" filter) can see the
+    # record half loaded. BitChord's `BitChordApplication.onCreate` opens it the
+    # same way, on a `startup-records` thread.
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        Downloads.init(this)\n"), (
+        "\n"
+        "        // Decoding the download record is three JSON blobs whose size follows the\n"
+        "        // size of the listener's download library. It runs on its own thread and is\n"
+        "        // joined before onCreate returns, so nothing after startup sees it half\n"
+        "        // loaded while the first frame is not waiting on the decode itself.\n"
+        "        val downloadsInit = thread(name = \"startup-records\") {\n"
+        "            Downloads.init(this)\n"
+        "        }\n"),
+        "LayaApplication Downloads.init thread")
+    s = _swap_text(s, (
+        "        com.music.laya.data.presence.AndroidPresence.install(this)\n"), (
+        "        com.music.laya.data.presence.AndroidPresence.install(this)\n"
+        "        downloadsInit.join()\n"),
+        "LayaApplication Downloads.init join")
+    write(p, s)
+    log("alloc", "the download record is decoded on its own thread instead of the main one")
 
 
 def strip_cast_and_wear(root):
@@ -2698,6 +2802,21 @@ def verify(root):
               "launch {\n                    waitForCoreFeed()\n"
               "                    if (!isCurrentHomeLoad(identity, generation)) return@launch\n"
               "                    YtMusicRepository.homeRecentlyPlayed()" in lh)
+        check("Explore does not load at launch",
+              "        loadHome()\n        loadExplore()" not in t
+              and "fun onExploreShown() {\n        if (!exploreRequested) loadExplore()\n    }" in t
+              and "private var exploreRequested = false" in t)
+    ma = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    if os.path.exists(ma):
+        check("the Explore tab asks for its own first load",
+              "if (currentFeed == MainViewModel.Feed.EXPLORE) viewModel.onExploreShown()"
+              in read(ma))
+    if os.path.exists(la_app):
+        t = read(la_app)
+        check("the download record is decoded off the main thread",
+              "\n        Downloads.init(this)\n" not in t
+              and 'thread(name = "startup-records")' in t
+              and "downloadsInit.join()" in t)
 
     itx = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/innertube/"
                              "InnerTubeXResolver.kt")
