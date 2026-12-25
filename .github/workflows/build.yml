@@ -194,10 +194,12 @@ jobs:
           REF="${{ needs.check.outputs.ref }}"
           [ -n "$REF" ] || REF="main"
           VER="${TAG##*-v}"
-          SECTION="Built from upstream ${REF}.
+          # The file name leads, so the build to download is obvious.
+          SECTION="### ${OUT}
 
-          Build ${N} · $(date -u +%Y-%m-%d)
-          ${CHANGES:-No pipeline changes since the previous build.}"
+          ${CHANGES:-No pipeline changes since the previous build.}
+
+          Built from upstream ${REF} · build ${N} · $(date -u +%Y-%m-%d)"
 
           if gh release view "$TAG" > /dev/null 2>&1; then
             BODY=$(gh release view "$TAG" --json body --jq .body)
