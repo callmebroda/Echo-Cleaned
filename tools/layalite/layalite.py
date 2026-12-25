@@ -1172,6 +1172,190 @@ def strip_play_lag(root):
                   "is not opened at launch")
 
 
+def strip_cold_start_alloc(root):
+    """Take the allocation storm out of the first seconds of a cold start.
+
+    The device log from a launch (LogFox, no heap dump available) shows the
+    collector thrashing for the first ~16 seconds of frames: GCs freeing
+    0.25-1.15 million objects and 14-48MB at a time plus 29-56MB of
+    large-object space, 556 "Waiting for a blocking GC Alloc" lines, and
+    frames of 1.4-2.6s. Two things in the app code account for it.
+
+    * **Home's tail is four more full response trees, built alongside the
+      core feed.** `MainViewModel.loadHome` asks for the core feed, the
+      second page, the listening history and both supplement browse pages at
+      once. Every Innertube response is deserialised whole into a
+      `kotlinx.serialization` `JsonElement` tree (Ktor's `.body<JsonObject>()`
+      in `Innertube.postMusic`), and a YouTube Music browse response is on
+      the order of 1-2MB of JSON — which is on the order of a million small
+      objects and tens of MB of tree, exactly the shape of those GCs. Five of
+      them were being built side by side while the first screen was still
+      composing. Only the core feed is needed to draw that screen, so it is
+      left alone; the other four now wait until the core feed is published,
+      and the supplements are staggered so only one tree is in flight at a
+      time. Nothing is removed: the same shelves arrive, a moment later.
+
+    * **The Bluetooth A2DP bind throws on every launch.** `LosslessOutput.init`
+      (called from `LayaApplication.onCreate` on the main thread) builds a
+      `BluetoothAudioTracker` and calls `start()`, which binds the A2DP
+      profile proxy with `getProfileProxy`. This build declares
+      `BLUETOOTH_CONNECT` (API 31+) but never the legacy `BLUETOOTH`
+      permission that a pre-12 phone requires for that bind, so on the
+      listener's device it threw `SecurityException: Need BLUETOOTH
+      permission` twice per launch, each with a binder round trip and a
+      logged stack. `start()` now returns immediately unless the permission
+      it needs is actually held; on a phone that has granted
+      `BLUETOOTH_CONNECT` the tracker runs exactly as before.
+
+    The prefetch/read-ahead, the lossless and source probe, and the addon
+    sources are deliberately untouched.
+    """
+    # ── the Bluetooth tracker: no permission, no bind, no stack ─────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/playback/audio/"
+                           "bluetooth/BluetoothAudioTracker.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    private fun hasBluetoothConnectPermission(): Boolean {"), (
+        "    /**\n"
+        "     * Whether the app holds the permission the A2DP proxy bind needs.\n"
+        "     *\n"
+        "     * From API 31 that is the runtime BLUETOOTH_CONNECT; below it, the install-time\n"
+        "     * BLUETOOTH permission. Binding without it throws SecurityException, so the bind\n"
+        "     * is not attempted at all.\n"
+        "     */\n"
+        "    private fun hasBluetoothPermission(): Boolean {\n"
+        "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return hasBluetoothConnectPermission()\n"
+        "        return androidx.core.content.ContextCompat.checkSelfPermission(\n"
+        "            context,\n"
+        "            android.Manifest.permission.BLUETOOTH,\n"
+        "        ) == android.content.pm.PackageManager.PERMISSION_GRANTED\n"
+        "    }\n"
+        "\n"
+        "    private fun hasBluetoothConnectPermission(): Boolean {"),
+        "BluetoothAudioTracker.hasBluetoothPermission")
+    s = _swap_text(s, (
+        "    fun start() {\n"
+        "        if (!isReceiverRegistered) {"), (
+        "    fun start() {\n"
+        "        // Nothing to monitor without the permission: the A2DP bind would throw\n"
+        "        // SecurityException and the binder round trip is wasted work at launch.\n"
+        "        if (!hasBluetoothPermission()) return\n"
+        "        if (!isReceiverRegistered) {"),
+        "BluetoothAudioTracker.start permission guard")
+    write(p, s)
+    log("launch", "BluetoothAudioTracker.start is a no-op without the Bluetooth permission: "
+                  "no SecurityException, no binder round trip at launch")
+
+    # ── Home's tail: after the core feed, one response at a time ─────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    s = read(p)
+
+    # The helper the deferred requests wait on, and the two constants it uses.
+    s = _swap_text(s, (
+        "    fun loadHome() {\n"), (
+        "    /**\n"
+        "     * Waits until the first screen has the core feed on it.\n"
+        "     *\n"
+        "     * Every Innertube response is deserialised whole into a JSON tree, and the core\n"
+        "     * feed's is the one the first screen needs. The rest of Home's requests — the\n"
+        "     * second page, the listening history, both supplement browse pages — wait here so\n"
+        "     * they are not read and parsed on top of it while the first frame is composing.\n"
+        "     * Bounded: a core feed that never arrives must not leave the tail unasked.\n"
+        "     */\n"
+        "    private suspend fun waitForCoreFeed() {\n"
+        "        var waited = 0L\n"
+        "        while (_home.value !is UiState.Success && waited < HOME_TAIL_MAX_WAIT_MS) {\n"
+        "            delay(HOME_TAIL_POLL_MS)\n"
+        "            waited += HOME_TAIL_POLL_MS\n"
+        "        }\n"
+        "        delay(HOME_TAIL_SETTLE_MS)\n"
+        "    }\n"
+        "\n"
+        "    fun loadHome() {\n"),
+        "MainViewModel.waitForCoreFeed")
+
+    # The second page: a deferred job of its own instead of a second parse on top
+    # of the core feed's.
+    s = _swap_text(s, (
+        "                            // The feed's second page, asked for at once rather than on scroll:\n"
+        "                            // YouTube often keeps \"Listen again\" (the Replay Mix) and \"Forgotten\n"
+        "                            // favorites\" there (#104). The scroll token is held back meanwhile so\n"
+        "                            // the same page is not asked for twice.\n"
+        "                            val second = feed.continuation?.let { YtMusicRepository.moreHome(it).getOrNull() }\n"
+        "                            if (!isCurrentHomeLoad(identity, generation)) return@onSuccess\n"
+        "                            second?.let { publishHomeShelves(it.shelves, feed = true) }\n"
+        "                            homeContinuation = if (second != null) second.continuation else feed.continuation\n"), (
+        "                            // The feed's second page — YouTube often keeps \"Listen again\" (the\n"
+        "                            // Replay Mix) and \"Forgotten favorites\" there (#104) — is another\n"
+        "                            // whole response read and parsed, and the first screen does not need\n"
+        "                            // it. Asked for once the core feed is on screen, and only if the\n"
+        "                            // scroll has not already taken the token.\n"
+        "                            val token = feed.continuation\n"
+        "                            homeContinuation = token\n"
+        "                            if (token != null) {\n"
+        "                                launch {\n"
+        "                                    waitForCoreFeed()\n"
+        "                                    if (!isCurrentHomeLoad(identity, generation)) return@launch\n"
+        "                                    if (homeContinuation != token) return@launch\n"
+        "                                    val second = YtMusicRepository.moreHome(token).getOrNull()\n"
+        "                                    if (!isCurrentHomeLoad(identity, generation)) return@launch\n"
+        "                                    second?.let { publishHomeShelves(it.shelves, feed = true) }\n"
+        "                                    homeContinuation =\n"
+        "                                        if (second != null) second.continuation else homeContinuation\n"
+        "                                }\n"
+        "                            }\n"),
+        "MainViewModel.loadHome second page")
+
+    # Recently played: same deferral, so its parse is not on top of the core feed's.
+    s = _swap_text(s, (
+        "            if (_signedIn.value) {\n"
+        "                launch {\n"
+        "                    YtMusicRepository.homeRecentlyPlayed()\n"), (
+        "            if (_signedIn.value) {\n"
+        "                launch {\n"
+        "                    waitForCoreFeed()\n"
+        "                    if (!isCurrentHomeLoad(identity, generation)) return@launch\n"
+        "                    YtMusicRepository.homeRecentlyPlayed()\n"),
+        "MainViewModel.loadHome recently played")
+
+    # The supplements: staggered, so only one response tree is built at a time.
+    s = _swap_text(s, (
+        "            YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.forEach { browseId ->\n"
+        "                launch {\n"
+        "                    try {\n"), (
+        "            YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.forEachIndexed { index, browseId ->\n"
+        "                launch {\n"
+        "                    // Staggered, not all at once: each is a whole response read into a\n"
+        "                    // JSON tree, and firing both on top of the core feed is what had the\n"
+        "                    // collector thrashing through the first seconds of the launch.\n"
+        "                    waitForCoreFeed()\n"
+        "                    delay(index * HOME_TAIL_STAGGER_MS)\n"
+        "                    try {\n"),
+        "MainViewModel.loadHome supplements")
+    write(p, s)
+    log("launch", "Home's tail (second page, listening history, both supplements) waits for "
+                  "the core feed to be on screen and runs staggered, so one response tree is "
+                  "parsed at a time instead of five at once")
+
+    # The three timing constants the deferral reads.
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "class MainViewModel(app: Application) : AndroidViewModel(app) {\n"), (
+        "/** How long Home's tail waits for the core feed before asking anyway. */\n"
+        "private const val HOME_TAIL_MAX_WAIT_MS = 8_000L\n"
+        "/** How often that wait looks. */\n"
+        "private const val HOME_TAIL_POLL_MS = 100L\n"
+        "/** A beat after the core feed lands, so its first frame is drawn before the next read. */\n"
+        "private const val HOME_TAIL_SETTLE_MS = 600L\n"
+        "/** Between the two supplement browse pages. */\n"
+        "private const val HOME_TAIL_STAGGER_MS = 1_200L\n"
+        "\n"
+        "class MainViewModel(app: Application) : AndroidViewModel(app) {\n"),
+        "MainViewModel tail timing constants")
+    write(p, s)
+
+
 def strip_cast_and_wear(root):
     """Remove Google Play Services: the Cast sender and the watch app bridge.
 
@@ -2473,6 +2657,34 @@ def verify(root):
         check("launch does not wait on the startup thread",
               "backgroundInit.join()" not in t)
 
+    # the cold-start allocation storm: the Bluetooth bind, and Home's tail
+    btt = os.path.join(root, "app/src/main/java/com/music/laya/playback/audio/"
+                             "bluetooth/BluetoothAudioTracker.kt")
+    if os.path.exists(btt):
+        t = read(btt)
+        check("the Bluetooth tracker does not bind without the permission",
+              "if (!hasBluetoothPermission()) return" in t
+              and "private fun hasBluetoothPermission(): Boolean {" in t
+              and t.index("if (!hasBluetoothPermission()) return")
+                  < t.index("getProfileProxy("))
+    mvm = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    if os.path.exists(mvm):
+        t = read(mvm)
+        lh = t.split("fun loadHome()")[1].split("private fun homeShelfRequestSettled")[0] \
+            if "fun loadHome()" in t else ""
+        check("Home's tail waits for the core feed", "waitForCoreFeed()" in lh
+              and "private suspend fun waitForCoreFeed() {" in t)
+        check("Home's second page is not parsed alongside the core feed",
+              "val second = feed.continuation?.let { YtMusicRepository.moreHome(it).getOrNull() }"
+              not in lh)
+        check("Home's supplements are staggered",
+              "HOME_SUPPLEMENT_BROWSE_IDS.forEachIndexed { index, browseId ->" in lh
+              and "delay(index * HOME_TAIL_STAGGER_MS)" in lh)
+        check("the listening history is deferred with the tail",
+              "launch {\n                    waitForCoreFeed()\n"
+              "                    if (!isCurrentHomeLoad(identity, generation)) return@launch\n"
+              "                    YtMusicRepository.homeRecentlyPlayed()" in lh)
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -2502,6 +2714,7 @@ def strip(root):
                neutralise_launch_work, strip_music_recognition, strip_cast_and_wear,
                strip_ui_entry_points,
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
+               strip_cold_start_alloc,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
