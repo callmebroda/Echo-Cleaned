@@ -1275,7 +1275,7 @@ def strip_cast_and_wear(root):
     s = _drop_lines(s, "        cast = speakers,", "SessionPlayer's cast argument")
     s = _swap_text(s, "    ) : ForwardingPlayer(player), CastSink {",
                    "    ) : ForwardingPlayer(player) {", "SessionPlayer's CastSink")
-    s = _drop_text(s, (
+    s = _swap_text(s, (
         "        // The listeners registered through this wrapper, kept so the receiver's\n"
         "        // changes can be announced to them. The phone's own player never\n"
         "        // announces them — it is paused, and as far as it knows nothing is\n"
@@ -1288,7 +1288,12 @@ def strip_cast_and_wear(root):
         "        init {\n"
         "            cast.sink = this\n"
         "        }\n"
-        "\n"), "SessionPlayer's listener bookkeeping")
+        "\n"),
+        "        // The listeners registered through this wrapper, kept so a DAC coming or\n"
+        "        // going can be announced to them. The phone's own player never announces\n"
+        "        // that — its device volume is not the one the volume bar shows.\n"
+        "        private val listeners = CopyOnWriteArraySet<Player.Listener>()\n"
+        "\n", "SessionPlayer's listener bookkeeping")
     s = _drop_text(s, (
         "            val CAST_DEVICE: DeviceInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)\n"
         "                .setMinVolume(0)\n"
@@ -1305,9 +1310,43 @@ def strip_cast_and_wear(root):
         "        /** The DAC's own volume stands in for the device's. */\n"
         "        private val dac: Boolean get() = DacVolume.level.value != null\n",
         "SessionPlayer.dac")
-    s = _drop_decl(s, "        fun onDacVolumeChanged(routeChanged: Boolean)", "onDacVolumeChanged")
-    s = _drop_decl(s, "        override fun addListener(listener: Player.Listener)", "addListener")
-    s = _drop_decl(s, "        override fun removeListener(listener: Player.Listener)", "removeListener")
+    # The DAC still comes and goes under this wrapper, and the volume bar and the
+    # notification have to hear about it. Told through the wrapper's own listener
+    # set, as it was, with the receiver's half of it gone.
+    s = _swap_text(s, (
+        "        fun onDacVolumeChanged(routeChanged: Boolean) {\n"
+        "            if (cast.active) return\n"
+        "            if (routeChanged) {\n"
+        "                val commands = availableCommands\n"
+        "                listeners.forEach { it.onAvailableCommandsChanged(commands) }\n"
+        "                val events = Player.Events(FlagSet.Builder().add("
+        "Player.EVENT_AVAILABLE_COMMANDS_CHANGED).build())\n"
+        "                listeners.forEach { it.onEvents(this, events) }\n"
+        "                onRemoteRouteChanged()\n"
+        "            } else {\n"
+        "                onRemoteVolumeChanged()\n"
+        "            }\n"
+        "        }\n"),
+        "        fun onDacVolumeChanged(routeChanged: Boolean) {\n"
+        "            if (routeChanged) {\n"
+        "                val commands = availableCommands\n"
+        "                listeners.forEach { it.onAvailableCommandsChanged(commands) }\n"
+        "                val events = Player.Events(FlagSet.Builder().add("
+        "Player.EVENT_AVAILABLE_COMMANDS_CHANGED).build())\n"
+        "                listeners.forEach { it.onEvents(this, events) }\n"
+        "                val info = getDeviceInfo()\n"
+        "                listeners.forEach { it.onDeviceInfoChanged(info) }\n"
+        "                val infoEvents = Player.Events(FlagSet.Builder().add("
+        "Player.EVENT_DEVICE_INFO_CHANGED).build())\n"
+        "                listeners.forEach { it.onEvents(this, infoEvents) }\n"
+        "            }\n"
+        "            val volume = getDeviceVolume()\n"
+        "            val muted = isDeviceMuted()\n"
+        "            listeners.forEach { it.onDeviceVolumeChanged(volume, muted) }\n"
+        "            val events = Player.Events(FlagSet.Builder().add("
+        "Player.EVENT_DEVICE_VOLUME_CHANGED).build())\n"
+        "            listeners.forEach { it.onEvents(this, events) }\n"
+        "        }\n", "onDacVolumeChanged")
 
     # the clock: ForwardingPlayer already answers all of these from the phone
     s = _drop_text(s, (
