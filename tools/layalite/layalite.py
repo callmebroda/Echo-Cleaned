@@ -1663,6 +1663,47 @@ def strip_launch_paging(root):
                  "each feed waits for the Library tab, the way Explore does")
 
 
+def strip_launch_lyrics(root):
+    """Lyrics wait for playback: a restored queue no longer races every provider at launch.
+
+    `PlaybackService` restores the last queue at startup with `setMediaItems` —
+    no stream resolved, so it is cheap — but the current media item is a real
+    track from that moment. `MainActivity`'s `LaunchedEffect(player.song?.videoId,
+    ...)` then asked `loadLyrics` for it on the first composition, so a cold
+    start fired the whole lyrics race — every enabled provider at once, lrc.red
+    among them — for a track nobody had pressed play on. Build 4's launch trace
+    has no playback at all and still opens a connection to the lyrics host.
+
+    The lookup now waits until the track is actually audible (`player.isPlaying`)
+    or the now-playing sheet is open on a paused track (`showNowPlaying`), which
+    is the same moment the lyrics are first looked at. The providers, their
+    order, the sources and `loadLyrics` itself are untouched.
+    """
+    p = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    LaunchedEffect(player.song?.videoId, player.durationMs, syncedLyricsEnabled, lyricsSources) {\n"
+        "        player.song?.let {"), (
+        "    LaunchedEffect(\n"
+        "        player.song?.videoId,\n"
+        "        player.durationMs,\n"
+        "        syncedLyricsEnabled,\n"
+        "        lyricsSources,\n"
+        "        player.isPlaying,\n"
+        "        showNowPlaying,\n"
+        "    ) {\n"
+        "        // A queue restored at launch makes player.song non-null with nothing\n"
+        "        // audible, so this asked every provider at cold start for a track nobody\n"
+        "        // had pressed play on. Wait for playback, or for the now-playing sheet\n"
+        "        // to be open on a paused track.\n"
+        "        if (!player.isPlaying && !showNowPlaying) return@LaunchedEffect\n"
+        "        player.song?.let {"),
+        "MainActivity lyrics wait for playback")
+    write(p, s)
+    log("alloc", "the lyrics lookup waits for playback or the now-playing sheet instead of "
+                 "racing every provider at launch for the restored track")
+
+
 def strip_cast_and_wear(root):
     """Remove Google Play Services: the Cast sender and the watch app bridge.
 
@@ -3036,6 +3077,17 @@ def verify(root):
               and "private var libraryDeep = false" in t
               and "private var libraryOnScreen = false" in t)
 
+    # the lyrics: nothing is looked up until a track is playing or the player sheet is open
+    ma = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    if os.path.exists(ma):
+        t = read(ma)
+        check("the lyrics lookup waits for playback or the now-playing sheet",
+              "if (!player.isPlaying && !showNowPlaying) return@LaunchedEffect" in t
+              and "        player.isPlaying,\n" in t
+              and "        showNowPlaying,\n" in t)
+        check("the lyrics lookup is still there once it runs",
+              "viewModel.loadLyrics(" in t)
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -3065,7 +3117,7 @@ def strip(root):
                neutralise_launch_work, strip_music_recognition, strip_cast_and_wear,
                strip_ui_entry_points,
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
-               strip_cold_start_alloc, strip_launch_paging,
+               strip_cold_start_alloc, strip_launch_paging, strip_launch_lyrics,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
