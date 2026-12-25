@@ -1,0 +1,18 @@
+name = "stream"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+# Where the FLAC comes from. The key and the User-Agent that go with it are
+# secrets, not vars — see the README.
+[vars]
+UPSTREAM_URL = "https://data.kouzu.in/api/v1/stream/lossless"
+INNERTUBE_CLIENT = "WEB_REMIX"
+INNERTUBE_VERSION = "1.20240101.01.00"
+PROXY_AUDIO = "0"
+
+# Secrets, set with `wrangler secret put <NAME>` (never in this file):
+#   ADDON_KEY     the passphrase the app sends as its apiKey / in the URL path
+#   UPSTREAM_KEY  the nightly API's apiKey header
+#   UPSTREAM_UA   the nightly API's User-Agent
+#   INNERTUBE_KEY YouTube Music's public web client key, used for search

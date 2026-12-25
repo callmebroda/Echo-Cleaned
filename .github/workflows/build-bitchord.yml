@@ -1,0 +1,166 @@
+name: Build BitChord APK
+
+# A bitchord-v* tag starts a build. A scheduled run looks for a new upstream
+# release first and only builds when there is one. Ordinary commits never start
+# anything.
+on:
+  push:
+    tags:
+      - "bitchord-v*"
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream tag, branch or SHA (blank = latest main)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_DIR: ${{ github.workspace }}/upstream
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_HOME: /usr/local/lib/android/sdk
+
+jobs:
+  check:
+    name: Is there a new upstream release?
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      ref: ${{ steps.c.outputs.ref }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - id: c
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          if [ "${{ github.event_name }}" = "push" ]; then
+            # our own tag names the release; the source comes from upstream's main
+            if gh release view "${{ github.ref_name }}" > /dev/null 2>&1; then
+              echo "already published: ${{ github.ref_name }}"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "${{ inputs.upstream_ref }}" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=${{ inputs.upstream_ref }}" >> "$GITHUB_OUTPUT"
+            echo "tag=bitchord-${{ inputs.upstream_ref }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Newest upstream release that is an app version (skips tags like models-v1).
+          TAG=$(gh api repos/TeamBitChord/BitChord/releases --jq \
+            '[.[] | select(.tag_name | test("^v?[0-9]"))][0].tag_name')
+          if [ -z "$TAG" ]; then echo "no upstream release found"; exit 1; fi
+          VER="${TAG#v}"
+          REL="bitchord-v$VER"
+          if gh release view "$REL" > /dev/null 2>&1; then
+            echo "upstream $TAG already built as $REL"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new upstream release: $TAG"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=$TAG" >> "$GITHUB_OUTPUT"
+            echo "tag=$REL" >> "$GITHUB_OUTPUT"
+          fi
+
+  apk:
+    name: arm64 APK
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    steps:
+      - name: Check out the recipe
+        uses: actions/checkout@v4
+
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - name: Install SDK, NDK and CMake
+        # BitChord compiles C++ through externalNativeBuild, so the NDK is required.
+        run: |
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-37" "build-tools;37.0.0" > /dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;28.2.13676358" "cmake;3.22.1" > /dev/null 2>&1 || true
+          echo "ndk:"; ls "$ANDROID_SDK_ROOT/ndk" 2>/dev/null || true
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: bitchord-gradle-${{ hashFiles('tools/bitchordlite/bitchordlite.py') }}
+          restore-keys: bitchord-gradle-
+
+      - name: Fetch upstream, strip it, check it
+        run: |
+          python3 tools/bitchordlite/bitchordlite.py all --dest "$UPSTREAM_DIR" --ref "${{ needs.check.outputs.ref }}"
+
+      - name: Make a debug keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -validity 10000
+
+      - name: Build
+        run: |
+          cd "$UPSTREAM_DIR"
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Show what came out
+        if: always()
+        run: |
+          find "$UPSTREAM_DIR/app/build/outputs" -name "*.apk" -exec ls -lh {} \; || true
+
+      - name: Upload the APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitchord-cleaned-arm64
+          path: ${{ env.UPSTREAM_DIR }}/app/build/outputs/apk/**/*.apk
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish to Releases
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="${{ needs.check.outputs.tag }}"
+          APK=$(find "$UPSTREAM_DIR/app/build/outputs/apk" -name "*.apk" | head -1)
+          OUT="bitchord-cleaned-${TAG}-arm64.apk"
+          cp "$APK" "$OUT"
+          gh release view "$TAG" > /dev/null 2>&1 || \
+            gh release create "$TAG" --title "BitChord Cleaned ${TAG}" \
+              --notes "Built from upstream ${{ needs.check.outputs.ref }}."
+          gh release upload "$TAG" "$OUT" --clobber
+          gh release edit "$TAG" --draft=false > /dev/null 2>&1 || true
+
+      - name: Upload the strip report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitchord-strip-report
+          path: ${{ env.UPSTREAM_DIR }}/BITCHORDLITE_REPORT.md
+          if-no-files-found: ignore
+          retention-days: 14

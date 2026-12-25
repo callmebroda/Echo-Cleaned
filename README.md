@@ -1,6 +1,6 @@
 # Stream Clean
 
-Build recipes for three Android music players, each stripped down to what I actually use.
+Build recipes for four Android music players, each stripped down to what I actually use.
 
 Nothing from any of the apps lives in this repository. A build clones upstream, applies the removal
 rules, checks the result, and compiles. When upstream changes, the next build picks it up — there
@@ -11,6 +11,7 @@ is nothing to sync by hand.
 | Echo Cleaned | [Echo Music](https://github.com/EchoMusicApp/Echo-Music) | `tools/echolite` | `echo-v*` | `com.broda.echo` |
 | Laya Cleaned | [Laya](https://github.com/impin2rex/Laya) | `tools/layalite` | `laya-v*` | `com.broda.laya` |
 | Yuma Cleaned | [YumaPlayer](https://github.com/MuwMx/YumaPlayer) | `tools/yumalite` | `yuma-v*` | `com.broda.yuma` |
+| BitChord Cleaned | [BitChord](https://github.com/TeamBitChord/BitChord) | `tools/bitchordlite` | `bitchord-v*` | `com.broda.bitchord` |
 
 Each has its own workflow and its own tag prefix. One never starts another, and none of them run
 on a plain commit.
@@ -25,7 +26,7 @@ The pipeline clones upstream at the ref you ask for, applies the rules, runs its
 the tree to Gradle. Rules are anchored: if upstream moves a function, the run stops and names the
 file and the pattern rather than producing a half-stripped tree.
 
-All three outputs are release builds — R8 shrinking on, not debuggable — for arm64 only. They are signed
+All four outputs are release builds — R8 shrinking on, not debuggable — for arm64 only. They are signed
 with a debug key generated fresh on each run, so every build carries a different signature. Re-sign
 before installing one over another.
 
@@ -82,12 +83,12 @@ Discord presence and the addon sources.
 
 ## Running a build
 
-Actions → choose a workflow → Run workflow. All three take an optional `upstream_ref`: a tag, branch
+Actions → choose a workflow → Run workflow. All four take an optional `upstream_ref`: a tag, branch
 or commit. Leave it empty for the latest `main`.
 
 Two artifacts come out: the APK, and a report of what that run removed. A successful build is also
 published to Releases, named after the upstream version — `echo-v1.4.12`, `laya-v1.10.1`,
-`yuma-v1.3.0`. Rebuilding the same version replaces the asset rather than adding a second one.
+`yuma-v1.3.0`, `bitchord-v1.12`. Rebuilding the same version replaces the asset rather than adding a second one.
 
 Each workflow also runs on a daily schedule. It looks for a new upstream release, and builds that
 tag only if no release for it exists yet.
@@ -109,7 +110,41 @@ cd ../laya-work && ./gradlew :app:assembleRelease
 
 python3 tools/yumalite/yumalite.py all --dest ../yuma-work
 cd ../yuma-work && ./gradlew :app:assembleRelease
+
+python3 tools/bitchordlite/bitchordlite.py all --dest ../bitchord-work
+cd ../bitchord-work && ./gradlew :app:assembleRelease
 ```
+
+## BitChord Cleaned
+
+BitChord — the project Laya is a fork of — built for the phone alone.
+
+**Removed:** the TV and Wear OS modules · the dev/prod flavour split · extra CPU architectures ·
+non-English resources and the low-density buckets · Google Play Services, and with it the Cast
+sender, the watch bridge and Drive sign-in (the APK carried `play-services*.properties` and
+`firebase-encoders*.properties` for them), plus the ADB client the phone used to install the watch
+app · the ONNX Runtime AAR behind Automix and Karaoke · the Listen Together page, its settings row
+and its player entry, and the Best Part switch.
+
+**Changed:** the app installs as `com.broda.bitchord`. Cast, the watch bridge and Drive sign-in are
+inert stand-ins that answer "no receiver, no watch, no grant", so the player and the settings still
+draw and still compile. Automix's beat tracker, the vocal tracker and karaoke's stem separator
+answer "no model". Drive backup itself stays — its REST calls are plain OkHttp.
+
+**Songs only, no lag:** the music video is never wanted, the player host reports no video support
+and no video version is looked up; the animated cover is forced off and its cache is never opened;
+launch runs no canvas cache, no model downloads and no karaoke stem wipe, and the first frame no
+longer waits on the startup thread.
+
+**Left alone:** the addon sources, the lossless/source probe, read-ahead, SMB, WebDAV, Last.fm,
+ListenBrainz, Discord, Spotify, the Android Auto surface and the JioSaavn source.
+
+## The addon worker
+
+`worker/` is a Cloudflare Worker that speaks the addon protocol both BitChord and Laya implement
+(`/manifest.json`, `/search`, `/stream/{id}`) and fronts a FLAC lossless API behind a passphrase.
+See [worker/README.md](worker/README.md) — it holds no credentials; the passphrase and the
+upstream's key live in Cloudflare secrets.
 
 ## Changing a rule
 
