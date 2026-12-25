@@ -34,6 +34,8 @@ changed.
 | `ai` | hub button, settings destination, settings rows, search index entries, `AiSettings.kt` |
 | `together` | Listen Together reduced to a no-op stub; screens, routes, dialog, deep link, menu entries removed |
 | `bestpart` | off by default |
+| `recognition` | music recognition removed: package, screens, widget, Quick Settings tile, `:shazamkit`, history table, routes, deep link and the nav-bar entry point |
+| `launch` | no network warm-up at launch: search-suggestion preload, DNS prefetch and the resolver's player-config warm-up removed |
 | `onnx` | ONNX dependency, implementations, model assets and the model loader removed |
 | `lyrics` | `kuromoji`/`tinypinyin` removed, romanisation becomes passthrough |
 | `icons` | drawable and mipmap files with no reference anywhere deleted |

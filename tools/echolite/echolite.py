@@ -1339,6 +1339,220 @@ FONT_UNICODES = ("U+0000-024F,U+02B0-02FF,U+0300-036F,U+1E00-1EFF,U+2000-206F,"
 FONT_FEATURES = "kern,liga,clig,calt"
 
 
+# --------------------------------------------------------------------------
+# v3 rules: music recognition, the launch-time network warm-ups
+# --------------------------------------------------------------------------
+
+
+def _drop_lines(s, needle, what, count=1):
+    """Delete every line holding `needle`, asserting how many there were."""
+    lines = s.splitlines(keepends=True)
+    keep = [l for l in lines if needle not in l]
+    gone = len(lines) - len(keep)
+    if gone != count:
+        raise RuleError(f"{what}: expected {count} line(s) with {needle!r}, found {gone}")
+    return "".join(keep)
+
+
+def _drop_text(s, text, what):
+    """Delete one exact block of text; it has to appear exactly once."""
+    n = s.count(text)
+    if n != 1:
+        raise RuleError(f"{what}: anchor matched {n} times")
+    return s.replace(text, "", 1)
+
+
+def _drop_region(s, start_pat, end_pat, what):
+    """Delete one region: from the start of `start_pat` to the end of `end_pat`.
+
+    Both have to match exactly once, so a moved anchor fails the run.
+    """
+    if len(re.findall(start_pat, s)) != 1:
+        raise RuleError(f"{what}: start anchor matched {len(re.findall(start_pat, s))} times")
+    if len(re.findall(end_pat, s)) != 1:
+        raise RuleError(f"{what}: end anchor matched {len(re.findall(end_pat, s))} times")
+    m = re.search(start_pat, s)
+    e = re.search(end_pat, s[m.end():])
+    end = m.end() + e.end()
+    if s[end:end + 1] == "\n":
+        end += 1
+    return s[:m.start()] + s[end:]
+
+
+def strip_music_recognition(root):
+    """Remove music recognition end to end.
+
+    The recognition package, its screens, its home-screen widget, its Quick
+    Settings tile, the `shazamkit` module and the history table all go. The
+    navigation bars keep their recognition slot — it is a null callback now, so
+    nothing is drawn and there is nothing to tap.
+    """
+    for rel in (
+        "app/src/main/kotlin/com/music/echo/recognition",
+        "app/src/main/kotlin/com/music/echo/ui/screens/recognition",
+        "app/src/main/kotlin/com/music/echo/widget/MusicRecognizerWidgetService.kt",
+        "app/src/main/kotlin/com/music/echo/widget/MusicRecognizerWidgetReceiver.kt",
+        "app/src/main/kotlin/com/music/echo/quicksettings/MusicRecognizerTileService.kt",
+        "shazamkit",
+        "core/src/main/kotlin/echo/music/iad1tya/db/entities/RecognitionHistory.kt",
+    ):
+        if delete_path(root, rel):
+            log("recognition", f"deleted {rel.split('/')[-1]}")
+    log("recognition", "recognition package, screens, widget, tile and the shazamkit module deleted")
+
+    # the module leaves the build
+    p = os.path.join(root, "settings.gradle.kts")
+    s = read(p)
+    s2, n = re.subn(r'\n *":shazamkit",', "", s)
+    if n != 1:
+        raise RuleError(f"settings.gradle.kts: :shazamkit include matched {n} times")
+    write(p, s2)
+    p = os.path.join(root, "app/build.gradle.kts")
+    s = read(p)
+    s2, n = re.subn(r'\n *implementation\(project\(":shazamkit"\)\)', "", s)
+    if n != 1:
+        raise RuleError(f"app/build.gradle.kts: shazamkit dependency matched {n} times")
+    write(p, s2)
+    log("recognition", ":shazamkit removed from the build")
+
+    # the two destinations and the search that opened one of them
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/NavigationBuilder.kt")
+    s = read(p)
+    s = _drop_lines(s, "import echo.music.iad1tya.ui.screens.recognition.RecognitionScreen",
+                   "RecognitionScreen import")
+    s = _drop_lines(s, "import echo.music.iad1tya.ui.screens.recognition.RecognitionHistoryScreen",
+                   "RecognitionHistoryScreen import")
+    s = _drop_lines(s, 'composable("recognition") { RecognitionScreen(navController) }',
+                   "recognition route")
+    s = _drop_lines(s, 'composable("recognition_history") { RecognitionHistoryScreen(navController) }',
+                   "recognition history route")
+    write(p, s)
+    log("recognition", "recognition and recognition_history routes unregistered")
+
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/search/SearchScreen.kt")
+    s = read(p)
+    s = _drop_lines(s, 'navController.navigate("recognition")', "search recognition fallback")
+    write(p, s)
+    log("recognition", "the search screen no longer falls back to the recognition page")
+
+    # MainActivity: the deep link, the entry point, the destination
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/MainActivity.kt")
+    s = read(p)
+    s = _drop_fun(s, "private fun handleRecognitionIntent(", "handleRecognitionIntent")
+    s = _drop_lines(s, "handleRecognitionIntent(", "handleRecognitionIntent call", count=4)
+    s = _drop_lines(s, "ACTION_RECOGNITION", "ACTION_RECOGNITION", count=3)
+    s = _drop_lines(s, "EXTRA_AUTO_START_RECOGNITION", "EXTRA_AUTO_START_RECOGNITION")
+    s = _drop_region(s, r'        val onMusicRecognitionClick: \(\(\) -> Unit\) =',
+                     r'navController\.navigate\("recognition"\) \{ launchSingleTop = true \}\n'
+                     r'            \}\n          \}',
+                     "onMusicRecognitionClick")
+    s = _drop_lines(s, "onMusicRecognitionClick = onMusicRecognitionClick,",
+                   "onMusicRecognitionClick argument", count=3)
+    s = _drop_lines(s, "musicRecognitionContentDescription = stringResource(R.string.recognition),",
+                   "musicRecognitionContentDescription argument", count=3)
+    write(p, s)
+    log("recognition", "deep link, intent handler and the nav-bar entry point removed "
+                       "(the bars' recognition slot is a null callback)")
+
+    # the manifest components
+    p = os.path.join(root, "app/src/main/AndroidManifest.xml")
+    s = read(p)
+    s = _drop_text(s, (
+        "\n        <!-- Music Recognizer Widget -->\n"
+        "        <receiver\n"
+        '            android:name=".widget.MusicRecognizerWidgetReceiver"\n'
+        '            android:exported="true"\n'
+        '            android:label="@string/widget_recognizer_name">\n'
+        "            <intent-filter>\n"
+        '                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+        '                <action android:name="echo.music.iad1tya.widget.recognizer.TAP_MIC" />\n'
+        '                <action android:name="echo.music.iad1tya.widget.recognizer.UPDATE" />\n'
+        '                <action android:name="echo.music.iad1tya.widget.recognizer.RESET" />\n'
+        "            </intent-filter>\n"
+        "\n"
+        "            <meta-data\n"
+        '                android:name="android.appwidget.provider"\n'
+        '                android:resource="@xml/recognizer_widget_info" />\n'
+        "        </receiver>\n"
+        "\n"
+        "        <service\n"
+        '            android:name=".widget.MusicRecognizerWidgetService"\n'
+        '            android:exported="false"\n'
+        '            android:foregroundServiceType="microphone" />\n'
+        "\n"
+        "        <!-- Music Recognizer Quick Settings Tile -->\n"
+        "        <service\n"
+        '            android:name=".quicksettings.MusicRecognizerTileService"\n'
+        '            android:label="@string/qs_tile_music_recognizer"\n'
+        '            android:icon="@drawable/ic_qs_echo_logo"\n'
+        '            android:exported="true"\n'
+        '            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">\n'
+        "            <intent-filter>\n"
+        '                <action android:name="android.service.quicksettings.action.QS_TILE" />\n'
+        "            </intent-filter>\n"
+        "        </service>\n"), "recognition widget, service and tile")
+    s = _drop_lines(s, "<!-- Microphone feature for music recognition (not required) -->",
+                   "microphone feature comment")
+    write(p, s)
+    log("recognition", "manifest: widget receiver, widget service and Quick Settings tile removed")
+
+    # the history table
+    p = os.path.join(root, "core/src/main/kotlin/echo/music/iad1tya/db/MusicDatabase.kt")
+    s = read(p)
+    s = _drop_lines(s, "import echo.music.iad1tya.db.entities.RecognitionHistory",
+                   "RecognitionHistory import")
+    s = _drop_lines(s, "RecognitionHistory::class,", "RecognitionHistory entity")
+    write(p, s)
+
+    p = os.path.join(root, "core/src/main/kotlin/echo/music/iad1tya/db/DatabaseDao.kt")
+    s = read(p)
+    s = _drop_lines(s, "import echo.music.iad1tya.db.entities.RecognitionHistory",
+                   "RecognitionHistory import")
+    s = _drop_region(s,
+                     r'  @Transaction\n  @Query\("SELECT \* FROM recognition_history '
+                     r'ORDER BY recognizedAt DESC"\)',
+                     r'  @Delete fun delete\(recognitionHistory: RecognitionHistory\)',
+                     "recognition history queries")
+    write(p, s)
+    log("recognition", "recognition history table, entity and queries removed")
+
+
+def strip_launch_warmups(root):
+    """Take the launch-time network warm-ups out of Application.onCreate.
+
+    YouTube.searchSuggestions("a") opened a connection and loaded the parsers
+    while the first screen was still coming up, and three InetAddress lookups
+    resolved YouTube's hosts before anything asked for them. Both only paid a
+    cold cost early; nothing at launch needs either. What is left — the settings
+    read, the worker schedule, the resolver's own init — is local work.
+    """
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/App.kt")
+    s = read(p)
+
+    s = _drop_region(s, r'    applicationScope\.launch\(Dispatchers\.IO\) \{\n      try \{\n'
+                        r'        java\.net\.InetAddress\.getByName\("music\.youtube\.com"\)',
+                     r'      \} catch \(e: Exception\) \{\n        // Ignore\n      \}\n    \}',
+                     "InetAddress prefetch block")
+
+    s = _drop_region(s, r'      // The first search of a session opened the connection and loaded its parsers '
+                        r'while the user\n',
+                     r'launch\(Dispatchers\.IO\) \{ YouTube\.searchSuggestions\("a"\) \}',
+                     "searchSuggestions warm-up")
+
+    # InnerTubeXResolver.init stays — it sets up the cipher config the player
+    # reads — but it no longer starts the network warm-up two seconds later.
+    write(p, s)
+    log("launch", "searchSuggestions warm-up and the InetAddress prefetch removed from App.onCreate")
+
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/utils/InnerTubeXResolver.kt")
+    s = read(p)
+    s2, n = re.subn(r'\n *scope\.launch \{ warm\(WARM_DELAY_MS\) \}', "", s)
+    if n != 1:
+        raise RuleError(f"InnerTubeXResolver: warm-up launch matched {n} times")
+    write(p, s2)
+    log("launch", "InnerTubeXResolver.init no longer starts its player-config warm-up at launch")
+
+
 def strip_ai_artwork(root):
     """Drop the last two AI entry points, which carry the biggest images."""
     p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/screens/library/LibraryScreen.kt")
@@ -1844,6 +2058,43 @@ def verify(root):
                     dangling.append(f"{f}:{name}")
     check("no dangling imports", not dangling, str(dangling[:5]))
 
+    # music recognition: package, screens, widget, tile, module, history table
+    rec_hits = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith(".kt"):
+                continue
+            p2 = os.path.join(base, f)
+            t = read(p2)
+            for sym in ("com.music.echo.recognition", "echo.music.iad1tya.recognition",
+                        "RecognitionScreen", "RecognitionHistory", "MusicRecognitionService",
+                        "MusicRecognizerWidget", "MusicRecognizerTileService",
+                        "RecognitionLaunchActivity", "RecognitionForegroundService",
+                        "ACTION_RECOGNITION", 'navigate("recognition")',
+                        'composable("recognition', "shazamkit"):
+                if sym in t:
+                    rec_hits.append(f"{os.path.relpath(p2, root)}:{sym}")
+    check("no recognition screen, route or package left", not rec_hits, str(rec_hits[:4]))
+    check("recognition package deleted",
+          not os.path.isdir(os.path.join(src, "com/music/echo/recognition"))
+          and not os.path.isdir(os.path.join(src, "com/music/echo/ui/screens/recognition")))
+    check("no shazamkit module",
+          not os.path.isdir(os.path.join(root, "shazamkit"))
+          and "shazamkit" not in read(os.path.join(root, "settings.gradle.kts")))
+    check("no recognition entry in the nav bars",
+          "onMusicRecognitionClick = onMusicRecognitionClick" not in ma)
+
+    # nothing warms the network up at launch
+    app_kt = read(os.path.join(src, "com/music/echo/App.kt"))
+    warmups = [c for c in ("YouTube.searchSuggestions(", "InetAddress.getByName(") if c in app_kt]
+    check("no network work at launch", not warmups, str(warmups))
+    itx = os.path.join(src, "com/music/echo/utils/InnerTubeXResolver.kt")
+    if os.path.exists(itx):
+        check("no launch warm-up in InnerTubeXResolver",
+              "warm(WARM_DELAY_MS)" not in read(itx))
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -1878,7 +2129,8 @@ def strip(root):
                promote_foss_sourceset,
                strip_foreign_abis, strip_resources, filter_locales,
                strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
-               strip_settings_rows, strip_listen_together, strip_onnx, strip_update_check, strip_cjk_romanizer,
+               strip_settings_rows, strip_listen_together, strip_music_recognition,
+               strip_launch_warmups, strip_onnx, strip_update_check, strip_cjk_romanizer,
                strip_ai_artwork,
                prune_unreferenced_icons, optimise_images, subset_fonts, install_workflow, write_readme,
                prune_dangling_imports,
