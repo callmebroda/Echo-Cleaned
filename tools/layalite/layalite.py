@@ -930,6 +930,7 @@ def neutralise_feature_objects(root):
     s = _drop_decl(s, "    private suspend fun fetch(model: Model, source: String, progress: (Long) -> Unit)",
                    "ModelDownloads.fetch(source)")
     # the HTTP client went with the fetch
+    s = _drop_lines(s, "private val client by lazy { ktorClient {} }", "ModelDownloads client")
     for imp in ("import io.ktor.client.request.prepareGet",
                 "import io.ktor.client.statement.bodyAsChannel",
                 "import io.ktor.http.isSuccess",
