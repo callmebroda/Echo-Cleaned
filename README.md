@@ -47,7 +47,8 @@ Laya, built for the phone alone.
 
 **Removed:** the TV, Wear OS and desktop modules · the dev/prod flavour split · extra CPU
 architectures · non-English resources and the low-density buckets · most of the bundled font data,
-subset to Latin.
+subset to Latin · Google Play Services, and with it Cast and the watch bridge (the APK carried
+`firebase-encoders*.properties` and `play-services*.properties` for them) · music recognition.
 
 **Changed:** the Dolby Atmos switch is available on any device instead of only where the codec list
 reports an E-AC-3 decoder, and starts off.

@@ -1009,6 +1009,604 @@ def neutralise_feature_objects(root):
     log("bestpart", "Best Part inert: no most-replayed fetch on the play path, nothing cached")
 
 
+def strip_cast_and_wear(root):
+    """Remove Google Play Services: the Cast sender and the watch app bridge.
+
+    `com.google.android.gms:play-services-cast-framework` and
+    `com.google.android.gms:play-services-wearable` both ride on the Play
+    services base, and that base is what put `firebase-encoders*.properties`
+    and `play-services*.properties` into the APK. The features go with the
+    dependency: the cast package, the Cast dialog, the wear package and the
+    Wear OS settings page are deleted, the Cast options provider and the watch
+    command service leave the manifest, and every call site — the player, the
+    service, the output sheet, the volume keys, the settings — loses the call
+    instead of getting a stub. What is left is a phone that plays on the phone,
+    so the session player's remote-speaker plumbing goes too: with no receiver
+    to report for, its clock overrides and its volume routing were branches on
+    a speaker that can no longer exist.
+    """
+    # What only the two features used, in :app: the Cast router they sat on,
+    # the watch Data Layer's remote-launch helper, and the ADB client the
+    # phone used to install the watch app.
+    p = os.path.join(root, "app/build.gradle.kts")
+    s = read(p)
+    s = _drop_text(s, (
+        "    // ---- Casting: Google Cast sender + the route discovery it sits on ----\n"
+        "    // The framework and the router only. media3-cast is left out on purpose:\n"
+        "    // its CastPlayer hands the receiver whatever URI a MediaItem carries, and\n"
+        "    // ours are `laya://` addresses that only the service's resolver can\n"
+        "    // turn into a real stream — see "
+        "[com.music.laya.playback.cast.CastPlayback].\n"
+        '    implementation("com.google.android.gms:play-services-cast-framework:22.2.0")\n'
+        '    implementation("androidx.mediarouter:mediarouter:1.8.1")\n'
+        "\n"), "the Cast dependency block")
+    s = _drop_text(s, (
+        "    // ---- The watch app (wearos/): Data Layer state out, commands in ----\n"
+        "    // See com.music.laya.wear.WearBridge. Rides on the Play services base\n"
+        "    // the Cast framework already brings, so it adds very little.\n"
+        '    implementation("com.google.android.gms:play-services-wearable:20.0.1")\n'
+        "    // Opens the watch app after an update, so its install prompt is on screen.\n"
+        '    implementation("androidx.wear:wear-remote-interactions:1.1.0")\n'
+        "\n"), "the watch Data Layer dependency block")
+    s = _drop_text(s, (
+        '    // ---- "Laya for Wear OS": the first install onto a watch ----\n'
+        "    // Without the Play Store only ADB can install on a watch, so this phone is\n"
+        "    // the ADB client, over the watch's Wireless debugging — see WatchInstaller.\n"
+        "    // GPL-3.0/Apache-2.0 dual-licensed. Its own BouncyCastle (jdk15to18) is the\n"
+        "    // same classes as the jdk18on one SMBJ already brings, so it is excluded;\n"
+        "    // bcpkix supplies the certificate the ADB client identifies itself with.\n"
+        '    implementation("com.github.MuntashirAkon:libadb-android:3.1.1") {\n'
+        '        exclude(group = "org.bouncycastle")\n'
+        "    }\n"
+        '    implementation("org.conscrypt:conscrypt-android:2.5.3")\n'
+        '    implementation("org.bouncycastle:bcpkix-jdk18on:1.85")\n'
+        "\n"), "the watch installer dependency block")
+    write(p, s)
+    log("gms", ":app drops the Cast router, the watch Data Layer helper and the watch "
+               "installer's ADB client with them")
+
+    # ── the dependency, in every module that declares it ────────────────
+    for mod in ("app", "tv", "wearos"):
+        f = os.path.join(root, mod, "build.gradle.kts")
+        if not os.path.exists(f):
+            continue
+        t = read(f)
+        t2 = re.sub(r'\n[ \t]*[a-z]*[Ii]mplementation\("com\.google\.android\.gms:[^\n]*', "", t)
+        if t2 != t:
+            write(f, t2)
+            log("gms", f"dropped the play-services dependency from :{mod}")
+
+    # ── the source that spoke to Play services ──────────────────────────
+    for rel in (
+        "app/src/main/java/com/music/laya/playback/cast",
+        "app/src/main/java/com/music/laya/ui/components/CastDialog.kt",
+        "app/src/main/java/com/music/laya/wear",
+        "app/src/main/java/com/music/laya/ui/screens/WearOsSettings.kt",
+    ):
+        if not delete_path(root, rel):
+            raise RuleError(f"cast/wear: {rel} is missing")
+    log("gms", "deleted the cast package (CastController, CastPlayback, CastOptionsProvider, "
+               "RemoteSpeaker), CastDialog.kt, the wear package (WearBridge, WatchInstaller, "
+               "WatchOutputState, WatchInstallTypes) and WearOsSettings.kt")
+
+    # ── the manifest components ─────────────────────────────────────────
+    p = os.path.join(root, "app/src/main/AndroidManifest.xml")
+    s = read(p)
+    s = _drop_text(s, (
+        "        <!-- Where the Cast framework asks how this app wants to cast. -->\n"
+        "        <meta-data\n"
+        '            android:name="com.google.android.gms.cast.framework'
+        '.OPTIONS_PROVIDER_CLASS_NAME"\n'
+        '            android:value="com.music.laya.playback.cast.CastOptionsProvider" />\n'),
+        "the Cast options provider meta-data")
+    s = _drop_text(s, (
+        "        <!--\n"
+        "          Commands from the Laya watch app (wearos/). Exported because Play\n"
+        "          services binds it; only messages from the same package and signing key\n"
+        "          on a paired watch are ever delivered, and only under this path.\n"
+        "        -->\n"
+        "        <service\n"
+        '            android:name=".wear.WearCommandService"\n'
+        '            android:exported="true">\n'
+        "            <intent-filter>\n"
+        '                <action android:name="com.google.android.gms.wearable'
+        '.MESSAGE_RECEIVED" />\n'
+        "                <data\n"
+        '                    android:host="*"\n'
+        '                    android:pathPrefix="/laya/command"\n'
+        '                    android:scheme="wear" />\n'
+        "            </intent-filter>\n"
+        "            <!-- The watch's player reading a track through the phone. -->\n"
+        "            <intent-filter>\n"
+        '                <action android:name="com.google.android.gms.wearable'
+        '.CHANNEL_EVENT" />\n'
+        "                <data\n"
+        '                    android:host="*"\n'
+        '                    android:pathPrefix="/laya/stream"\n'
+        '                    android:scheme="wear" />\n'
+        "            </intent-filter>\n"
+        "        </service>\n"), "the watch command service")
+    write(p, s)
+    log("gms", "manifest: the Cast options provider meta-data and the watch command service "
+               "removed")
+
+    # ── PlaybackService: the receivers, and the calls that drove them ───
+    p = os.path.join(root, "app/src/main/java/com/music/laya/playback/PlaybackService.kt")
+    s = read(p)
+    for imp in (
+        "import com.music.laya.playback.cast.CastController",
+        "import com.music.laya.playback.cast.CastPlayback",
+        "import com.music.laya.playback.cast.CastSink",
+        "import com.music.laya.playback.cast.RemoteSpeaker",
+        "import com.music.laya.playback.cast.Speakers",
+        "import com.music.laya.playback.cast.CastStream",
+        "import com.music.laya.wear.WearBridge",
+    ):
+        s = _drop_lines(s, imp, imp)
+
+    # the resolver kept only to hand a receiver a URL
+    s = _drop_text(s, (
+        "    /**\n"
+        "     * The stream resolver the player's own data source runs, kept so a Cast\n"
+        "     * receiver can be handed the URL it would have produced — see\n"
+        "     * [resolveForCast]. Null until [onCreate] has built it.\n"
+        "     */\n"
+        "    private var streamResolver: ResolvingDataSource.Resolver? = null\n"
+        "\n"), "the streamResolver field")
+    s = _drop_text(s, "        this.streamResolver = streamResolver\n", "the streamResolver assignment")
+
+    # the two speakers and the one the session player reported
+    s = _drop_text(s, (
+        "    /**\n"
+        "     * What plays on a Cast receiver, when the music is on one. The phone's\n"
+        "     * player keeps the queue and is held paused; this is what the session\n"
+        "     * player answers with in the meantime. See [CastPlayback].\n"
+        "     */\n"
+        "    private val castPlayback = CastPlayback(\n"
+        "        scope = scope,\n"
+        "        localPlayer = { player },\n"
+        "        resolve = ::resolveForCast,\n"
+        "        say = { message -> Toast.makeText(applicationContext, message, "
+        "Toast.LENGTH_SHORT).show() },\n"
+        "    )\n"
+        "\n"
+        "    /**\n"
+        "     * The Laya watch app as the speaker — the same model as Cast: the phone\n"
+        "     * keeps the queue paused, the watch plays it and owns the clock. See\n"
+        "     * [WearBridge.createSpeaker].\n"
+        "     */\n"
+        "    private val watchSpeaker by lazy {\n"
+        "        WearBridge.createSpeaker(this, scope, localPlayer = { player }, "
+        "onChanged = { publishWidgetState() })\n"
+        "    }\n"
+        "\n"
+        "    /** Every remote speaker, as the one the session player reports. */\n"
+        "    private val speakers by lazy { Speakers(listOf(castPlayback, watchSpeaker)) }\n"
+        "\n"), "the castPlayback, watchSpeaker and speakers fields")
+
+    # the transitions told to them
+    s = _drop_text(s, (
+        "            // Something started the phone's own player while a receiver is the\n"
+        "            // speaker — an internal path, since the session player's door\n"
+        "            // already sends a listener's play to the receiver. The phone goes\n"
+        "            // quiet again and the receiver is asked instead.\n"
+        "            if (playWhenReady) player?.let(speakers::onLocalStartedPlaying)\n"),
+        "onLocalStartedPlaying")
+    s = _drop_text(s, (
+        "            // A receiver, if it is the speaker, is put on whatever became\n"
+        "            // current — or it is the one that moved, and this is the phone\n"
+        "            // catching up, which [CastPlayback] tells apart by track.\n"
+        "            speakers.onLocalTransition(mediaItem, reason)\n"
+        "\n"), "onLocalTransition")
+    s = _drop_lines(s, "            speakers.onLocalRepeatChanged(repeatMode)", "onLocalRepeatChanged")
+    s = _drop_lines(s, "                speakers.onLocalQueueChanged()", "onLocalQueueChanged")
+
+    # the watch's republishes and the session that held the service in the foreground
+    s = _drop_text(s, (
+        "                // The watch extrapolates its progress ring from the last\n"
+        "                // position it was given, the same way Discord does.\n"
+        "                WearBridge.republish(this@PlaybackService, exoPlayer)\n"),
+        "the watch republish on seek")
+    s = _drop_lines(s, "player?.let { WearBridge.republish(this@PlaybackService, it) }",
+                    "the watch republish on repeat change")
+    s = _drop_text(s, (
+        "        // While the watch is the speaker this process serves its audio, and a\n"
+        "        // paused service drops out of the foreground after ten minutes — after\n"
+        "        // which Android may freeze the process mid-stream. Held up for the\n"
+        "        // length of the session instead.\n"
+        "        scope.launch {\n"
+        "            WearBridge.watchSession.collect { onWatch ->\n"
+        "                setForegroundServiceTimeoutMs(\n"
+        "                    if (onWatch) WATCH_SESSION_FOREGROUND_MS else "
+        "DEFAULT_FOREGROUND_SERVICE_TIMEOUT_MS,\n"
+        "                )\n"
+        "            }\n"
+        "        }\n"), "the watch session foreground block")
+    s = _drop_text(s, (
+        "/** How long the service may stay in the foreground, paused, while the watch plays. */\n"
+        "private const val WATCH_SESSION_FOREGROUND_MS = 6 * 60 * 60 * 1000L\n"
+        "\n"), "WATCH_SESSION_FOREGROUND_MS")
+    s = _drop_text(s, (
+        "        // The watch, when it is the speaker, reads tracks through this same chain.\n"
+        "        WearBridge.attachStreams(AudioCache.playbackFactory(defaultDataSourceFactory))\n"),
+        "the watch streams")
+    s = _drop_text(s, (
+        "        // The watch app follows the widget — same moments, same snapshot.\n"
+        "        WearBridge.publish(this, snapshot, reported, playing)\n"), "the watch publish")
+
+    # Cast: the session that outlived the app, the bounded-context guard, the teardown
+    s = _drop_text(s, (
+        "        // Last, so a receiver that outlived the app is adopted by a service\n"
+        "        // whose queue is already restored.\n"
+        "        CastController.ensureStarted(this)\n"
+        "        CastController.attach(castPlayback)\n"), "CastController.ensureStarted/attach")
+    s = _drop_text(s, (
+        "        if (CastController.state.value.casting || castPlayback.active) {\n"
+        "            // MainActivity normally keeps Cast on the full-queue path. This\n"
+        "            // closes the race where a receiver connects after the tap but\n"
+        "            // before this session command is handled.\n"
+        "            BoundedContextRequests.discard(requestToken)\n"
+        "            return\n"
+        "        }\n"), "the bounded-context Cast guard")
+    s = _drop_text(s, (
+        "            // A receiver left playing with nothing on the phone to drive it\n"
+        "            // would run out its few queued tracks and stop on its own anyway;\n"
+        "            // better to say so now than leave the TV on a casting screen.\n"
+        "            if (castPlayback.active) CastController.disconnect(resumeHere = false)\n"),
+        "the Cast disconnect on task removal")
+    s = _drop_text(s, (
+        "        WearBridge.attachStreams(null)\n"
+        "        WearBridge.releaseSpeaker()\n"
+        "        // Let go of the receiver's player but leave its session alone: a\n"
+        "        // service that idles out while casting is not the listener choosing to\n"
+        "        // stop, and the next one picks the session up where it was.\n"
+        "        CastController.detach(castPlayback)\n"
+        "        castPlayback.release()\n"), "the Cast and watch teardown in onDestroy")
+
+    # resolveForCast: only a receiver asked for the resolved URL
+    s = _drop_decl(s, "    private suspend fun resolveForCast(item: MediaItem): CastStream?",
+                   "PlaybackService.resolveForCast")
+
+    # ── SessionPlayer: the remote speaker it reported for ───────────────
+    s = _drop_text(s, (
+        "        /** Cast or the watch, whichever is the speaker — its clock is what this "
+        "reports. */\n"
+        "        private val cast: RemoteSpeaker,\n"), "SessionPlayer's cast parameter")
+    s = _drop_lines(s, "        cast = speakers,", "SessionPlayer's cast argument")
+    s = _swap_text(s, "    ) : ForwardingPlayer(player), CastSink {",
+                   "    ) : ForwardingPlayer(player) {", "SessionPlayer's CastSink")
+    s = _drop_text(s, (
+        "        // The listeners registered through this wrapper, kept so the receiver's\n"
+        "        // changes can be announced to them. The phone's own player never\n"
+        "        // announces them — it is paused, and as far as it knows nothing is\n"
+        "        // happening.\n"
+        "        private val listeners = CopyOnWriteArraySet<Player.Listener>()\n"
+        "        private var reportedPlayWhenReady = false\n"
+        "        private var reportedPlaybackState = Player.STATE_IDLE\n"
+        "        private var reportedIsPlaying = false\n"
+        "\n"
+        "        init {\n"
+        "            cast.sink = this\n"
+        "        }\n"
+        "\n"), "SessionPlayer's listener bookkeeping")
+    s = _drop_text(s, (
+        "            val CAST_DEVICE: DeviceInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)\n"
+        "                .setMinVolume(0)\n"
+        "                .setMaxVolume(100)\n"
+        "                .build()\n"
+        "\n"
+        "            /** A hardware key press, as a share of the receiver's range. */\n"
+        "            const val VOLUME_STEP = 0.05f\n"
+        "\n"), "SessionPlayer's receiver device and volume step")
+    s = _swap_text(s, (
+        "        /** The DAC's own volume stands in for the device's, unless a receiver is the "
+        "speaker. */\n"
+        "        private val dac: Boolean get() = !cast.active && DacVolume.level.value != null\n"),
+        "        /** The DAC's own volume stands in for the device's. */\n"
+        "        private val dac: Boolean get() = DacVolume.level.value != null\n",
+        "SessionPlayer.dac")
+    s = _drop_decl(s, "        fun onDacVolumeChanged(routeChanged: Boolean)", "onDacVolumeChanged")
+    s = _drop_decl(s, "        override fun addListener(listener: Player.Listener)", "addListener")
+    s = _drop_decl(s, "        override fun removeListener(listener: Player.Listener)", "removeListener")
+
+    # the clock: ForwardingPlayer already answers all of these from the phone
+    s = _drop_text(s, (
+        "        // While a receiver is the speaker the phone's player is paused and its\n"
+        "        // clock is stale, so everything that describes playback is the\n"
+        "        // receiver's. The queue, the metadata and the commands stay the\n"
+        "        // phone's.\n"
+        "        override fun getPlayWhenReady() = if (cast.active) cast.playWhenReady else "
+        "super.getPlayWhenReady()\n"
+        "\n"
+        "        override fun isPlaying() = if (cast.active) cast.isPlaying else super.isPlaying()\n"
+        "\n"
+        "        override fun getPlaybackState() = if (cast.active) cast.playbackState else "
+        "super.getPlaybackState()\n"
+        "\n"
+        "        override fun getCurrentPosition() = if (cast.active) cast.positionMs else "
+        "super.getCurrentPosition()\n"
+        "\n"
+        "        override fun getContentPosition() = if (cast.active) cast.positionMs else "
+        "super.getContentPosition()\n"
+        "\n"
+        "        override fun getBufferedPosition() = if (cast.active) cast.positionMs else "
+        "super.getBufferedPosition()\n"
+        "\n"
+        "        override fun getContentBufferedPosition() =\n"
+        "            if (cast.active) cast.positionMs else super.getContentBufferedPosition()\n"
+        "\n"
+        "        override fun getDuration(): Long =\n"
+        "            if (cast.active && cast.durationMs != C.TIME_UNSET) cast.durationMs else "
+        "super.getDuration()\n"
+        "\n"
+        "        override fun getContentDuration(): Long =\n"
+        "            if (cast.active && cast.durationMs != C.TIME_UNSET) cast.durationMs else "
+        "super.getContentDuration()\n"
+        "\n"
+        "        // The receiver is a remote output with a volume of its own, which is\n"
+        "        // what makes the hardware keys move it instead of the phone's.\n"),
+        "SessionPlayer's receiver clock overrides")
+    s = _swap_text(s,
+                   "        override fun isDeviceMuted(): Boolean = if (cast.active || dac) false else "
+                   "super.isDeviceMuted()",
+                   "        override fun isDeviceMuted(): Boolean = if (dac) false else "
+                   "super.isDeviceMuted()", "SessionPlayer.isDeviceMuted")
+    s = _swap_text(s, "            if (!cast.active && !dac) super.setDeviceMuted(muted, flags)",
+                   "            if (!dac) super.setDeviceMuted(muted, flags)",
+                   "SessionPlayer.setDeviceMuted(flags)")
+    s = _swap_text(s, "            if (!cast.active && !dac) super.setDeviceMuted(muted)",
+                   "            if (!dac) super.setDeviceMuted(muted)", "SessionPlayer.setDeviceMuted")
+    s = _drop_text(s, (
+        "        private fun nudgeReceiverVolume(delta: Float) =\n"
+        "            cast.setVolume(cast.deviceVolume / 100f + delta)\n"
+        "\n"), "nudgeReceiverVolume")
+    for gone in ("        override fun onRemotePlaybackChanged()",
+                 "        override fun onRemoteRouteChanged()",
+                 "        override fun onRemoteVolumeChanged()",
+                 "        private fun castPrevious()"):
+        s = _drop_decl(s, gone, gone.strip())
+    # the doc that introduced it goes with it (a one-line KDoc is not skipped above)
+    s = _drop_lines(s, "        /** Back, on a receiver: restart past the first seconds, else the "
+                       "previous track. */", "the castPrevious doc comment")
+    # the receiver's branches: its own clock, its own volume, its own transport
+    s = _drop_lines(s, "cast.active ->", "SessionPlayer's receiver branches", count=8)
+    s = _drop_text(s, (
+        "            // The track already on the receiver: a position in it is the\n"
+        "            // receiver's to seek, not the paused phone's.\n"
+        "            if (cast.active && mediaItemIndex == wrappedPlayer.currentMediaItemIndex) {\n"
+        "                cast.seekTo(positionMs)\n"
+        "                return\n"
+        "            }\n"), "SessionPlayer.seekTo on the receiver")
+    n = 0
+    while re.search(r"if \(cast\.active\)\s*\{", s):
+        s = drop_block(s, r"if \(cast\.active\)\s*\{", "SessionPlayer's receiver branch")
+        n += 1
+    if n != 9:
+        raise RuleError(f"SessionPlayer: expected 9 receiver branches, dropped {n}")
+    if "cast." in s or "cast ==" in s or "CastController" in s or "WearBridge" in s:
+        raise RuleError("PlaybackService.kt still names the receiver or the watch")
+    # the blocks that went leave single blank lines behind, not gaps
+    s = re.sub(r"\n{4,}", "\n\n", s)
+    write(p, s)
+    log("gms", "PlaybackService: Cast and watch gone — the speakers, their transitions, the "
+               "resolver kept for a receiver, and the session player's receiver clock, volume "
+               "and transport branches")
+
+    # ── the player host: the cast and watch entries of the output sheet ──
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/AndroidPlayerHost.kt")
+    s = read(p)
+    for imp in ("import com.music.laya.wear.WearBridge",
+                "import com.music.laya.playback.cast.CastController"):
+        s = _drop_lines(s, imp, imp)
+    s = _swap_text(s, (
+        "    override val volume: SystemVolume by lazy { CastAwareVolume(InAppVolume("
+        "MusicStreamVolume(app), scope), scope) }"),
+        "    override val volume: SystemVolume by lazy { DacAwareVolume(InAppVolume("
+        "MusicStreamVolume(app), scope), scope) }", "the volume wrapper")
+    s = _swap_text(s, (
+        "    @Composable\n"
+        "    override fun rememberAudioOutputs(): List<AudioOutputDevice> {\n"
+        "        val outputs = rememberAndroidAudioOutputs()\n"
+        "        val cast by CastController.state.collectAsStateWithLifecycle()\n"
+        "        val watch by WearBridge.watchOutput.collectAsStateWithLifecycle()\n"
+        "        // While a receiver is the speaker no output of this phone is the one\n"
+        "        // playing, so none of them is lit; the Cast or watch row is.\n"
+        "        return if (cast.casting || watch.active) outputs.map { it.copy(isActive = false) } "
+        "else outputs\n"
+        "    }\n"),
+        "    @Composable\n"
+        "    override fun rememberAudioOutputs(): List<AudioOutputDevice> =\n"
+        "        rememberAndroidAudioOutputs()\n", "rememberAudioOutputs' cast and watch reads")
+    s = _swap_text(s, (
+        "    override fun selectAudioOutput(id: Int?) {\n"
+        "        // Picking an output of this phone is picking this phone: the receiver\n"
+        "        // is let go of, and the music carries on here if it was playing.\n"
+        "        if (CastController.state.value.casting) CastController.disconnect(resumeHere = true)\n"
+        "        AudioRouting.select(id)\n"
+        "        WearBridge.leaveWatchOutput()\n"
+        "    }\n"
+        "\n"
+        "    override val watchOutput: StateFlow<WatchOutputUi> by lazy {\n"
+        "        WearBridge.watchOutput\n"
+        "            .map { WatchOutputUi(available = it.available, name = it.name, "
+        "active = it.active) }\n"
+        "            .stateIn(scope, SharingStarted.Eagerly, WatchOutputUi())\n"
+        "    }\n"
+        "\n"
+        "    override fun refreshWatchOutput() = WearBridge.refreshWatchOutput(app)\n"
+        "\n"
+        "    override fun selectWatchOutput() {\n"
+        "        // One speaker at a time: a receiver lets go first, quietly, and the\n"
+        "        // watch picks the queue up from where the phone's player is.\n"
+        "        if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)\n"
+        "        WearBridge.selectWatchOutput()\n"
+        "    }\n"
+        "\n"),
+        "    override fun selectAudioOutput(id: Int?) {\n"
+        "        AudioRouting.select(id)\n"
+        "    }\n"
+        "\n", "selectAudioOutput and the watch output overrides")
+    s = _drop_text(s, (
+        "    override val castState: StateFlow<CastUi> by lazy {\n"
+        "        CastController.ensureStarted(app)\n"
+        "        CastController.state\n"
+        "            .map { CastUi(supported = it.supported, connectedName = it.connectedName, "
+        "connecting = it.connecting) }\n"
+        "            .stateIn(scope, SharingStarted.Eagerly, CastUi())\n"
+        "    }\n"
+        "\n"
+        "    @Composable\n"
+        "    override fun CastDialog(hazeState: HazeState, onDismiss: () -> Unit) =\n"
+        "        com.music.laya.ui.components.CastDialog(hazeState = hazeState, onDismiss = onDismiss)\n"
+        "\n"), "castState and CastDialog overrides")
+    s = _swap_text(s, (
+        "/**\n"
+        " * The volume bar's level: the receiver's while the music is on one, the DAC's\n"
+        " * own while direct USB output drives it, the music stream's otherwise. The two "
+        "are different numbers on different devices, and\n"
+        " * the bar must never show one while moving the other.\n"
+        " */\n"
+        "private class CastAwareVolume(\n"),
+        "/**\n"
+        " * The volume bar's level: the DAC's own while direct USB output drives it, the\n"
+        " * music stream's otherwise. The two are different numbers on different devices,\n"
+        " * and the bar must never show one while moving the other.\n"
+        " */\n"
+        "private class DacAwareVolume(\n", "the volume wrapper class and its doc")
+    s = _swap_text(s, (
+        "    override val level: StateFlow<Float> = combine(\n"
+        "        system.level,\n"
+        "        CastController.volume,\n"
+        "        CastController.state.map { it.casting },\n"
+        "        WearBridge.watchOutput,\n"
+        "        DacVolume.level,\n"
+        "    ) { phone, receiver, casting, watch, dac ->\n"
+        "        when {\n"
+        "            casting -> receiver\n"
+        "            watch.active -> watch.volume\n"
+        "            // Direct USB: the music stream no longer reaches the DAC, so its\n"
+        "            // own hardware volume is the only one that means anything.\n"
+        "            dac != null -> dac\n"
+        "            else -> phone\n"
+        "        }\n"
+        "    }\n"),
+        "    override val level: StateFlow<Float> = combine(\n"
+        "        system.level,\n"
+        "        DacVolume.level,\n"
+        "    ) { phone, dac ->\n"
+        "        when {\n"
+        "            // Direct USB: the music stream no longer reaches the DAC, so its\n"
+        "            // own hardware volume is the only one that means anything.\n"
+        "            dac != null -> dac\n"
+        "            else -> phone\n"
+        "        }\n"
+        "    }\n", "the volume bar's level")
+    s = _swap_text(s, (
+        "    override fun set(level: Float) {\n"
+        "        when {\n"
+        "            CastController.state.value.casting -> CastController.setVolume(level)\n"
+        "            WearBridge.watchOutput.value.active -> WearBridge.setWatchVolume(level)\n"
+        "            DacVolume.level.value != null -> DacVolume.set(level)\n"
+        "            else -> system.set(level)\n"
+        "        }\n"
+        "    }\n"),
+        "    override fun set(level: Float) {\n"
+        "        when {\n"
+        "            DacVolume.level.value != null -> DacVolume.set(level)\n"
+        "            else -> system.set(level)\n"
+        "        }\n"
+        "    }\n", "the volume bar's setter")
+    if "CastController" in s or "WearBridge" in s or "CastAwareVolume" in s:
+        raise RuleError("AndroidPlayerHost.kt still names Cast or the watch")
+    write(p, s)
+    log("gms", "AndroidPlayerHost: no cast state, no CastDialog, no watch output — the host "
+               "interface's own no-cast and no-watch defaults answer for them")
+
+    # ── the volume keys: no receiver to leave alone ─────────────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/components/DacVolumeHud.kt")
+    s = read(p)
+    for imp in ("import com.music.laya.playback.cast.CastController",
+                "import com.music.laya.wear.WearBridge"):
+        s = _drop_lines(s, imp, imp)
+    s = _swap_text(s, (
+        "    if (DacVolume.level.value == null || CastController.state.value.casting || "
+        "WearBridge.watchOutput.value.active) {\n"),
+        "    if (DacVolume.level.value == null) {\n", "handleDacVolumeKey's guard")
+    write(p, s)
+    log("gms", "DacVolumeHud: the volume keys no longer wait on a cast or watch session")
+
+    # ── MainActivity: the cast guards, the Wear OS page and its settings row
+    p = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    s = read(p)
+    s = _drop_lines(s, "import com.music.laya.playback.cast.CastController", "the CastController import")
+    s = _drop_lines(s, "import com.music.laya.ui.screens.WearOsScreen", "the WearOsScreen import")
+    s = _swap_text(s, (
+        "                // A Cast session still owns the full queue on the phone so the\n"
+        "                // receiver can follow its existing queue semantics. The bounded\n"
+        "                // service path is local-player-only; the service repeats this\n"
+        "                // guard for commands that race a newly connected receiver.\n"
+        "                if (boundedContext && !CastController.state.value.casting) {\n"),
+        "                if (boundedContext) {\n", "the bounded-context Cast guard")
+    s = _swap_text(s, (
+        "                                    val useBounded =\n"
+        "                                        (page.type == BrowseType.ALBUM || "
+        "page.type == BrowseType.PLAYLIST) &&\n"
+        "                                            selected?.contextEntryKey()?.let("
+        "pageSongKeys::contains) == true &&\n"
+        "                                            !CastController.state.value.casting\n"),
+        "                                    val useBounded =\n"
+        "                                        (page.type == BrowseType.ALBUM || "
+        "page.type == BrowseType.PLAYLIST) &&\n"
+        "                                            selected?.contextEntryKey()?.let("
+        "pageSongKeys::contains) == true\n", "useBounded")
+    s = _drop_text(s, (
+        "                                    onWearOs = { navigator.push(AppRoute.WearOs) }\n"
+        "                                        .takeIf { com.music.laya.wear.WatchInstaller"
+        ".available(LocalContext.current) },\n"), "the Wear OS settings row")
+    i = s.find("} else if (pageRoute == AppRoute.WearOs) {")
+    if i < 0:
+        raise RuleError("the Wear OS page branch is not in MainActivity.kt")
+    brace = s.index("{", i)
+    end = match_brace(s, brace) + 1
+    if s[end:end + 1] == "\n":
+        end += 1
+    # keep the leading '}': it closes the branch before this one
+    s = s[:i + 1] + s[end:]
+    s = _drop_lines(s, "AppRoute.WearOs -> stringResource(R.string.wear_os_page_title)",
+                    "the Wear OS page title")
+    if "AppRoute.WearOs" in s or "CastController" in s or "WatchInstaller" in s:
+        raise RuleError("MainActivity.kt still names the Wear OS page or Cast")
+    write(p, s)
+    log("gms", "MainActivity: the Wear OS page, its route, its settings row and both Cast "
+               "guards removed")
+
+    # ── the route itself, its settings row and the watch's update check ──
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/navigation/AppNavigator.kt")
+    s = read(p)
+    s = _drop_lines(s, "data object WearOs : AppRoute", "AppRoute.WearOs")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/AndroidSettingsHost.kt")
+    s = read(p)
+    s = _drop_lines(s, "import com.music.laya.ui.screens.WearOsSettingsRow",
+                    "the WearOsSettingsRow import")
+    s = _drop_text(s, (
+        "    @Composable\n"
+        "    override fun WearOsRow(onClick: () -> Unit) = WearOsSettingsRow(onClick)\n"
+        "\n"), "the Wear OS settings row override")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    s = read(p)
+    s = _drop_text(s, (
+        "        // A phone that has just been updated carries a newer watch build; pass it on.\n"
+        "        com.music.laya.wear.WatchInstaller.autoUpdate(getApplication())\n"),
+        "the watch update check")
+    write(p, s)
+    log("gms", "the Wear OS route, its settings row and the watch's update check on launch "
+               "removed")
+
+
 def strip_compose_locales(root):
     """Keep only English Compose resources.
 
@@ -1574,6 +2172,39 @@ def verify(root):
               "suspend fun get(id: String, allowStale: Boolean = false): Entry? = null" in h
               and "suspend fun put(id: String, heat: Heatmap?): Unit = Unit" in h)
 
+    # Google Play Services: the dependency and everything that existed for it.
+    gms = []
+    for mod in sorted(os.listdir(root)):
+        g = os.path.join(root, mod, "build.gradle.kts")
+        if os.path.exists(g) and "com.google.android.gms" in read(g):
+            gms.append(f"{mod}/build.gradle.kts")
+    check("no play-services dependency in any module", not gms, str(gms))
+
+    left = []
+    for b, _, fs in os.walk(os.path.join(root, "app/src/main")):
+        for f in fs:
+            if not f.endswith((".kt", ".xml")):
+                continue
+            t = read(os.path.join(b, f))
+            for needle in ("play-services", "cast.framework", "playback.cast", "music.laya.wear",
+                           "CastController", "CastPlayback", "CastOptionsProvider", "CastDialog",
+                           "RemoteSpeaker", "WearBridge", "WatchInstaller", "wearable"):
+                if needle in t:
+                    left.append(f"{f}:{needle}")
+    check("no play-services, cast or wear source left", not left, str(left[:6]))
+    app_src = os.path.join(root, "app/src/main/java/com/music/laya")
+    check("cast and wear packages deleted",
+          not os.path.exists(os.path.join(app_src, "playback/cast"))
+          and not os.path.exists(os.path.join(app_src, "wear"))
+          and not os.path.exists(os.path.join(app_src, "ui/components/CastDialog.kt"))
+          and not os.path.exists(os.path.join(app_src, "ui/screens/WearOsSettings.kt")))
+    check("manifest has no Cast options provider or watch service",
+          "OPTIONS_PROVIDER_CLASS_NAME" not in man and "wearable" not in man)
+    psvc = read(os.path.join(app_src, "playback/PlaybackService.kt"))
+    check("the session player reports for no remote speaker",
+          "cast.active" not in psvc and "castPlayback" not in psvc
+          and "WearBridge" not in psvc and "CastController" not in psvc)
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -1600,7 +2231,8 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, unlock_dolby, strip_update_check,
-               neutralise_launch_work, strip_music_recognition, strip_ui_entry_points,
+               neutralise_launch_work, strip_music_recognition, strip_cast_and_wear,
+               strip_ui_entry_points,
                neutralise_feature_objects, strip_onnx_runtime,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):

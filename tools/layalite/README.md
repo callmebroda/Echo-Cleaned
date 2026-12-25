@@ -21,6 +21,7 @@ python3 layalite.py verify --dest ./x
 | `abi` | non-arm64 `jniLibs` deleted |
 | `res` | non-English `values-*` removed, in `res` and in the Compose resources; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
 | `recognition` | music recognition removed: Shazam package, screen, tile, launcher shortcut, routes, manifest components |
+| `gms` | Google Play Services removed: the Cast and wearable dependencies, the cast package, the Cast dialog, the wear package, the Wear OS settings page, the Cast options provider and watch command service in the manifest, and every call site in the player, service and UI |
 | `ui` | Listen Together and Best Part routes, settings rows and player entries removed |
 | `aifilter`/`models`/`karaoke`/`together`/`bestpart` | the feature objects are inert: no network, no model downloads, no party sockets, no most-replayed fetch |
 | `launch` | no network or model work at launch |
