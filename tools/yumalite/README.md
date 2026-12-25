@@ -24,6 +24,8 @@ python3 yumalite.py verify --dest ./x
 | `fonts` | variable axes pinned except weight, glyphs subset to Latin |
 | `ai/together` | the AI and Together settings screens, their routes and their UI entries removed |
 | `delete` | the AI translation service deleted; its two call sites become no-ops |
+| `recognition` | music recognition removed: package, screens, `:shazamkit`, Quick Settings tile, launcher shortcut, deep link, microphone permission |
+| `launch` | the launch path is checked to do no WebView or network work |
 | `ci` | `build-yuma.yml`, triggered by `yuma-v*` tags, a daily upstream check, or manually |
 
 ## Requirements

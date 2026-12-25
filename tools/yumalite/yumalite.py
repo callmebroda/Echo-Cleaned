@@ -364,6 +364,256 @@ def delete_ai_and_together(root):
         log("delete", f"removed {', '.join(removed)}")
 
 
+# --------------------------------------------------------------------------
+# v3 rules: music recognition, the launch-time work
+# --------------------------------------------------------------------------
+
+
+def _drop_lines(s, needle, what, count=1):
+    """Delete every line holding `needle`, asserting how many there were."""
+    lines = s.splitlines(keepends=True)
+    keep = [l for l in lines if needle not in l]
+    gone = len(lines) - len(keep)
+    if gone != count:
+        raise RuleError(f"{what}: expected {count} line(s) with {needle!r}, found {gone}")
+    return "".join(keep)
+
+
+def _drop_text(s, text, what):
+    """Delete one exact block of text; it has to appear exactly once."""
+    if "\r\n" in s:
+        text = text.replace("\n", "\r\n")
+    n = s.count(text)
+    if n != 1:
+        raise RuleError(f"{what}: anchor matched {n} times")
+    return s.replace(text, "", 1)
+
+
+def _swap_text(s, text, repl, what):
+    if "\r\n" in s:
+        text = text.replace("\n", "\r\n")
+        repl = repl.replace("\n", "\r\n")
+    n = s.count(text)
+    if n != 1:
+        raise RuleError(f"{what}: anchor matched {n} times")
+    return s.replace(text, repl, 1)
+
+
+def strip_music_recognition(root):
+    """Remove music recognition end to end.
+
+    The `musicrecognition` package, its screens and history sheet, the
+    `shazamkit` module, the Quick Settings tile, the launcher shortcut, the
+    deep-link action and the microphone permission all go. The toolbar's
+    recognition slot stays as a null callback, so the overflow menu shows it
+    disabled rather than gone — the player and the queue are untouched.
+    """
+    for rel in (
+        "app/src/main/kotlin/re/muwmix/yuma/musicrecognition",
+        "app/src/main/kotlin/re/muwmix/yuma/ui/screens/musicrecognition",
+        "shazamkit",
+        "app/src/main/res/drawable/shortcut_music_recognition.xml",
+    ):
+        if delete_path(root, rel):
+            log("recognition", f"deleted {rel.split('/')[-1]}")
+    log("recognition", "musicrecognition package, its screens and the shazamkit module deleted")
+
+    # the module leaves the build
+    p = os.path.join(root, "settings.gradle.kts")
+    s = read(p)
+    s = _drop_lines(s, 'include(":shazamkit")', ":shazamkit include")
+    write(p, s)
+    p = os.path.join(root, "app/build.gradle.kts")
+    s = read(p)
+    s = _drop_lines(s, 'implementation(project(":shazamkit"))', "shazamkit dependency")
+    write(p, s)
+    log("recognition", ":shazamkit removed from the build")
+
+    # the route and its screen
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/navigation/NavigationBuilder.kt")
+    s = read(p)
+    s = _drop_lines(s, "import re.muwmix.yuma.musicrecognition.MusicRecognitionRoute",
+                    "MusicRecognitionRoute import")
+    s = _drop_lines(s, "import re.muwmix.yuma.ui.screens.musicrecognition.MusicRecognitionScreen",
+                    "MusicRecognitionScreen import")
+    s = _drop_text(s, (
+        "    yumaComposable(MusicRecognitionRoute) {\n"
+        "        MusicRecognitionScreen(navController)\n"
+        "    }\n"), "music recognition route")
+    write(p, s)
+    log("recognition", "music_recognition route unregistered")
+
+    # the start destination that the shortcut used to open
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/navigation/NavigationHost.kt")
+    s = read(p)
+    s = _drop_lines(s, "import re.muwmix.yuma.musicrecognition.MusicRecognitionRoute",
+                    "MusicRecognitionRoute import")
+    s = _drop_lines(s, "launchMusicRecognitionFromShortcut: Boolean = false,",
+                    "launchMusicRecognitionFromShortcut parameter")
+    s = _swap_text(s, (
+        "                startDestination =\n"
+        "                    if (launchMusicRecognitionFromShortcut) {\n"
+        "                        MusicRecognitionRoute\n"
+        "                    } else {\n"
+        "                        when (tabOpenedFromShortcut ?: defaultOpenTab) {\n"
+        "                            NavigationTab.HOME -> Screens.Home.route\n"
+        "                            NavigationTab.LIBRARY -> Screens.Library.route\n"
+        "                            else -> Screens.Home.route\n"
+        "                        }\n"
+        "                    },\n"), (
+        "                startDestination =\n"
+        "                    when (tabOpenedFromShortcut ?: defaultOpenTab) {\n"
+        "                        NavigationTab.HOME -> Screens.Home.route\n"
+        "                        NavigationTab.LIBRARY -> Screens.Library.route\n"
+        "                        else -> Screens.Home.route\n"
+        "                    },\n"), "startDestination")
+    write(p, s)
+    log("recognition", "the shortcut no longer opens the app on the recognition route")
+
+    # the shortcut flag threaded through the scaffold
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/scaffold/ScaffoldAppState.kt")
+    s = read(p)
+    s = _drop_lines(s, "import re.muwmix.yuma.musicrecognition.ACTION_MUSIC_RECOGNITION",
+                    "ACTION_MUSIC_RECOGNITION import")
+    s = _drop_lines(s, "val launchMusicRecognitionFromShortcut: Boolean,", "flag field")
+    s = _drop_lines(s, "val launchMusicRecognitionFromShortcut = remember {",
+                    "flag value")
+    s = _swap_text(s, "        blurNavBar, blurRadius, tabOpenedFromShortcut, "
+                      "launchMusicRecognitionFromShortcut, topLevelScreens,\n",
+                   "        blurNavBar, blurRadius, tabOpenedFromShortcut, topLevelScreens,\n",
+                   "flag remember key")
+    s = _swap_text(s, "            tabOpenedFromShortcut = tabOpenedFromShortcut, "
+                      "launchMusicRecognitionFromShortcut = launchMusicRecognitionFromShortcut,\n",
+                   "            tabOpenedFromShortcut = tabOpenedFromShortcut,\n",
+                   "flag constructor argument")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/scaffold/ScaffoldBody.kt")
+    s = read(p)
+    s = _drop_lines(s, "launchMusicRecognitionFromShortcut = appState.launchMusicRecognitionFromShortcut,",
+                    "flag argument")
+    write(p, s)
+    log("recognition", "launchMusicRecognitionFromShortcut removed from the scaffold state")
+
+    # the deep link
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/models/ParsedIntentAction.kt")
+    s = read(p)
+    s = _drop_lines(s, "data object MusicRecognition : ParsedIntentAction", "MusicRecognition action")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/utils/IntentParser.kt")
+    s = read(p)
+    s = _drop_lines(s, "import re.muwmix.yuma.musicrecognition.ACTION_MUSIC_RECOGNITION",
+                    "ACTION_MUSIC_RECOGNITION import")
+    s = _drop_text(s, (
+        "        if (intent.action == ACTION_MUSIC_RECOGNITION) {\n"
+        "            return ParsedIntentAction.MusicRecognition\n"
+        "        }\n"
+        "\n"), "ACTION_MUSIC_RECOGNITION branch")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/navigation/MainIntentRouter.kt")
+    s = read(p)
+    s = _drop_lines(s, "import re.muwmix.yuma.musicrecognition.openMusicRecognition",
+                    "openMusicRecognition import")
+    s = _drop_text(s, (
+        "            is ParsedIntentAction.MusicRecognition -> {\n"
+        "                navController.openMusicRecognition()\n"
+        "            }\n"), "MusicRecognition intent branch")
+    write(p, s)
+    log("recognition", "the recognition deep link is gone from the intent parser and router")
+
+    # the toolbar entry point: the slot stays, with nothing behind it
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/player/host/NavigationToolbarBridge.kt")
+    s = read(p)
+    s = _drop_lines(s, "import re.muwmix.yuma.musicrecognition.MusicRecognitionRoute",
+                    "MusicRecognitionRoute import")
+    s = _swap_text(s, (
+        "        onMusicRecognitionClick =\n"
+        "            if (shouldShowHomeShuffleButton) {\n"
+        "                { navController.navigate(MusicRecognitionRoute) }\n"
+        "            } else {\n"
+        "                null\n"
+        "            },\n"), "        onMusicRecognitionClick = null,\n", "recognition toolbar action")
+    s = _swap_text(s, (
+        "        musicRecognitionContentDescription =\n"
+        "            if (shouldShowHomeShuffleButton) {\n"
+        "                stringResource(\n"
+        "                    R.string.music_recognition,\n"
+        "                )\n"
+        "            } else {\n"
+        "                \"\"\n"
+        "            },\n"), "        musicRecognitionContentDescription = \"\",\n",
+                   "recognition toolbar description")
+    write(p, s)
+    log("recognition", "the toolbar's recognition action is a null callback (shown disabled)")
+
+    # the launcher shortcut
+    p = os.path.join(root, "app/src/main/res/xml-v25/shortcuts.xml")
+    s = read(p)
+    s = _drop_text(s, (
+        "    <shortcut\n"
+        "        android:enabled=\"true\"\n"
+        "        android:icon=\"@drawable/shortcut_music_recognition\"\n"
+        "        android:shortcutId=\"music_recognition\"\n"
+        "        android:shortcutShortLabel=\"@string/music_recognition\">\n"
+        "        <intent\n"
+        "            android:action=\"re.muwmix.yuma.action.MUSIC_RECOGNITION\"\n"
+        "            android:targetClass=\"re.muwmix.yuma.MainActivity\"\n"
+        "            android:targetPackage=\"re.muwmix.yuma\" />\n"
+        "    </shortcut>\n"), "music_recognition launcher shortcut")
+    write(p, s)
+    log("recognition", "the launcher's Recognize shortcut removed")
+
+    # the microphone the feature needed
+    p = os.path.join(root, "app/src/main/AndroidManifest.xml")
+    s = read(p)
+    s = _drop_lines(s, 'android:name="android.permission.RECORD_AUDIO"', "RECORD_AUDIO permission")
+    s = _drop_lines(s, 'android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"',
+                    "FOREGROUND_SERVICE_MICROPHONE permission")
+    s = _drop_text(s, (
+        "        <service\n"
+        "            android:name=\".musicrecognition.MusicRecognitionTileService\"\n"
+        "            android:permission=\"android.permission.BIND_QUICK_SETTINGS_TILE\"\n"
+        "            android:exported=\"true\"\n"
+        "            android:icon=\"@drawable/mic\"\n"
+        "            android:label=\"@string/music_recognition\">\n"
+        "            <intent-filter>\n"
+        "                <action android:name=\"android.service.quicksettings.action.QS_TILE\" />\n"
+        "            </intent-filter>\n"
+        "        </service>\n"
+        "\n"), "recognition Quick Settings tile")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/onboarding/OnboardingRepository.kt")
+    s = read(p)
+    s = _drop_lines(s, "OnboardingPermissionId.MICROPHONE, Manifest.permission.RECORD_AUDIO",
+                    "onboarding microphone permission")
+    write(p, s)
+    log("recognition", "manifest: the tile and the microphone permissions removed; onboarding "
+                       "no longer asks for the microphone")
+
+
+def neutralise_launch_work(root):
+    """Keep the launch path off the network and out of a WebView.
+
+    BotGuardTokenGenerator.initialize only records the application context —
+    the WebView, the BotGuard bootstrap and the token mint are all behind
+    preWarm()/mintToken(), neither of which is called from App.onCreate — and
+    PreferenceStore.start is a preferences read. Both stay, and a check below
+    pins that: if upstream ever moves the WebView into initialize(), the build
+    stops here instead of shipping a cold start that boots one.
+    """
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/App.kt")
+    s = read(p)
+    # nothing in the launch path may warm the engine up or resolve a host
+    for needle in ("preWarm(", "InetAddress", "searchSuggestions", "WebView"):
+        if needle in s:
+            raise RuleError(f"App.kt: launch work appeared: {needle}")
+    log("launch", "App.onCreate still only initialises the token generator's context and reads "
+                  "preferences (no WebView, no network)")
+
+
 def strip_foreign_abis(root):
     removed = 0
     for mod in os.listdir(root):
@@ -782,6 +1032,53 @@ def verify(root):
                     dangling.append(f"{f}:{name}")
     check("no dangling imports", not dangling, str(dangling[:4]))
 
+    # music recognition: package, screens, module, tile, shortcut, deep link
+    rec_hits = []
+    for base, _, fs in os.walk(root):
+        if "/.git" in base:
+            continue
+        for f in fs:
+            if not f.endswith((".kt", ".xml")):
+                continue
+            p2 = os.path.join(base, f)
+            t = read(p2)
+            for sym in ("musicrecognition", "MusicRecognitionRoute", "MusicRecognitionScreen",
+                        "ACTION_MUSIC_RECOGNITION", "openMusicRecognition",
+                        "launchMusicRecognitionFromShortcut", "shazamkit",
+                        "shortcut_music_recognition"):
+                if sym in t:
+                    rec_hits.append(f"{os.path.relpath(p2, root)}:{sym}")
+    check("no recognition screen, route or package left", not rec_hits, str(rec_hits[:4]))
+    check("recognition package deleted",
+          not os.path.isdir(os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/musicrecognition"))
+          and not os.path.isdir(os.path.join(
+              root, "app/src/main/kotlin/re/muwmix/yuma/ui/screens/musicrecognition")))
+    check("no shazamkit module",
+          not os.path.isdir(os.path.join(root, "shazamkit"))
+          and "shazamkit" not in read(os.path.join(root, "settings.gradle.kts")))
+    man = read(os.path.join(root, "app/src/main/AndroidManifest.xml"))
+    check("manifest has no recognition tile or microphone permission",
+          ".musicrecognition." not in man and "RECORD_AUDIO" not in man)
+    sc = os.path.join(root, "app/src/main/res/xml-v25/shortcuts.xml")
+    check("no recognition launcher shortcut",
+          os.path.exists(sc) and "music_recognition" not in read(sc))
+    ob = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/onboarding/OnboardingRepository.kt")
+    if os.path.exists(ob):
+        check("onboarding asks for no microphone permission",
+              "OnboardingPermissionId.MICROPHONE" not in read(ob))
+
+    # nothing warms a WebView or the network up at launch
+    app_kt = read(os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/App.kt"))
+    warmups = [c for c in ("preWarm(", "InetAddress", "searchSuggestions", "WebView")
+               if c in app_kt]
+    check("no network work at launch", not warmups, str(warmups))
+    bg = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/utils/potoken/BotGuardTokenGenerator.kt")
+    if os.path.exists(bg):
+        t = read(bg)
+        check("BotGuardTokenGenerator.initialize is inert",
+              "fun initialize(context: Context) {\n        appContext = context.applicationContext"
+              in t and "WebView(" not in t.split("fun initialize(")[1][:200])
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -808,7 +1105,8 @@ def fetch(dest, ref):
 
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, promote_foss_sourceset, disable_ai_and_together,
-               delete_ai_and_together, patch_ai_call_sites,
+               delete_ai_and_together, patch_ai_call_sites, strip_music_recognition,
+               neutralise_launch_work,
                strip_foreign_abis, strip_resources, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
