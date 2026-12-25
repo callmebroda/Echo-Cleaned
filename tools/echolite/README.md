@@ -34,6 +34,7 @@ changed.
 | `ai` | hub button, settings destination, settings rows, search index entries, `AiSettings.kt` |
 | `together` | Listen Together reduced to a no-op stub; screens, routes, dialog, deep link, menu entries removed |
 | `bestpart` | off by default |
+| `play lag` | songs only: the video screen is never offered — no music video is searched for, no video stream is resolved and no second ExoPlayer is built; the animated cover is forced off and the composable that drew its clip builds nothing; launch waits on no thread |
 | `recognition` | music recognition removed: package, screens, widget, Quick Settings tile, `:shazamkit`, history table, routes, deep link and the nav-bar entry point |
 | `launch` | no network warm-up at launch: search-suggestion preload, DNS prefetch and the resolver's player-config warm-up removed |
 | `onnx` | ONNX dependency, implementations, model assets and the model loader removed |
@@ -46,7 +47,7 @@ changed.
 
 ## Verification
 
-`verify` runs 40 checks. The ones that matter most:
+`verify` runs 61 checks. The ones that matter most:
 
 - no forbidden gradle token (firebase, onnx, kuromoji, cast)
 - exactly one abi filter, `arm64-v8a`
@@ -58,6 +59,8 @@ changed.
 - no dangling imports
 - every `R.drawable`/`@drawable` reference resolves to a real resource
 - every Kotlin file still brace-balanced
+- no video stream is resolved, no video player is built, and the animated cover is forced off
+- launch waits on no startup thread
 
 The last three exist because deleting a file or a block is otherwise invisible until the compiler
 sees it: an unresolved import, a missing member and a pruned-but-still-referenced resource are all

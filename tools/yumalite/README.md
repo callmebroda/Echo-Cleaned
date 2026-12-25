@@ -25,7 +25,8 @@ python3 yumalite.py verify --dest ./x
 | `ai/together` | the AI and Together settings screens, their routes and their UI entries removed |
 | `delete` | the AI translation service deleted; its two call sites become no-ops |
 | `recognition` | music recognition removed: package, screens, `:shazamkit`, Quick Settings tile, launcher shortcut, deep link, microphone permission |
-| `launch` | the launch path is checked to do no WebView or network work |
+| `play lag` | songs only: no music video is matched, resolved or drawn — the resolver answers nothing, no stream is resolved for a track, the video session builds no player and video mode never opens; the animated cover is forced off and its cache is never opened |
+| `launch` | the launch path is checked to do no WebView or network work, to open no canvas cache and to wait on no thread |
 | `ci` | `build-yuma.yml`, triggered by `yuma-v*` tags, a daily upstream check, or manually |
 
 ## Requirements

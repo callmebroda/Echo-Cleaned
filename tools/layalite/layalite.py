@@ -868,6 +868,23 @@ def strip_ui_entry_points(root):
     write(p, s)
     log("ui", "Listen Together and Best Part settings rows removed")
 
+    # The two strings only that row used are left over. Nothing reads them, so
+    # they go with it — from the Compose resource set and from the app's own
+    # strings. (`best_part` and `best_part_description` stay: the inert pill
+    # still shows them.)
+    for rel in ("sharedUi/src/commonMain/composeResources/values/strings.xml",
+                "app/src/main/res/values/strings.xml"):
+        p = os.path.join(root, rel)
+        if not os.path.exists(p):
+            continue
+        t = read(p)
+        t = _drop_lines(t, '<string name="show_best_part">', f"{rel} show_best_part")
+        t = _drop_lines(t, '<string name="show_best_part_subtitle">',
+                        f"{rel} show_best_part_subtitle")
+        write(p, t)
+    log("res", "dropped the orphaned show_best_part strings from the Compose resources and "
+                "from app/src/main/res")
+
     # Best Part is off for good: the switch that turned it on is gone, and so is
     # the stored value. The pill never appears, so nothing asks YouTube for a
     # most-replayed curve on the play path.
@@ -1068,6 +1085,14 @@ def strip_play_lag(root):
         "        false\n"), "MusicVideoChoice.pictureWanted")
     write(p, s)
     log("video", "MusicVideoChoice forced to audio-only: no track ever wants a picture up")
+
+    # The unit test for the old behaviour: pictureWanted is false for every song
+    # now, so the test that asserted a video shows its picture would fail the build.
+    if not delete_path(root, "shared/src/commonTest/kotlin/com/music/laya/data/settings/"
+                              "MusicVideoChoiceTest.kt"):
+        raise RuleError("the stale MusicVideoChoiceTest.kt is missing")
+    log("video", "deleted MusicVideoChoiceTest.kt: it asserted a video track shows its picture, "
+                 "which is no longer true")
 
     p = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/AndroidPlayerHost.kt")
     s = read(p)
@@ -2292,6 +2317,20 @@ def verify(root):
     check("best part stays off",
           "showBestPart.value = value" not in aset and "getBoolean(KEY_BEST_PART" not in aset)
 
+    # the settings row is gone, and so are the two strings only it used
+    left = []
+    for rel in ("sharedUi/src/commonMain/composeResources/values/strings.xml",
+                "app/src/main/res/values/strings.xml"):
+        f = os.path.join(root, rel)
+        if os.path.exists(f) and "show_best_part" in read(f):
+            left.append(rel)
+    for sub in ("sharedUi/src/commonMain", "app/src/main"):
+        for b, _, fs in os.walk(os.path.join(root, sub)):
+            for f in fs:
+                if f.endswith(".kt") and "show_best_part" in read(os.path.join(b, f)):
+                    left.append(f"{f}:show_best_part")
+    check("no best part setting strings left", not left, str(left[:4]))
+
     # the stripped features are inert where they live, not only at the launch call site
     ai2 = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt")
     if os.path.exists(ai2):
@@ -2398,6 +2437,10 @@ def verify(root):
         check("the video choice is forced to audio-only",
               "fun pictureWanted(song: Song?, preferMusicOnly: Boolean, watching: String?, "
               "hiding: String?): Boolean =\n        false" in read(mvc))
+    check("the stale music video choice test is gone",
+          not os.path.exists(os.path.join(
+              root, "shared/src/commonTest/kotlin/com/music/laya/data/settings/"
+                    "MusicVideoChoiceTest.kt")))
     aph = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/AndroidPlayerHost.kt")
     if os.path.exists(aph):
         check("the player host offers no music video",

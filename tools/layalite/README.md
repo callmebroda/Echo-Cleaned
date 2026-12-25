@@ -22,10 +22,10 @@ python3 layalite.py verify --dest ./x
 | `res` | non-English `values-*` removed, in `res` and in the Compose resources; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
 | `recognition` | music recognition removed: Shazam package, screen, tile, launcher shortcut, routes, manifest components |
 | `gms` | Google Play Services removed: the Cast and wearable dependencies, the cast package, the Cast dialog, the wear package, the Wear OS settings page, the Cast options provider and watch command service in the manifest, and every call site in the player, service and UI |
-| `ui` | Listen Together and Best Part routes, settings rows and player entries removed |
+| `ui` | Listen Together and Best Part routes, settings rows and player entries removed, and the two `show_best_part` strings only that row used dropped with them |
 | `aifilter`/`models`/`karaoke`/`together`/`bestpart` | the feature objects are inert: no network, no model downloads, no party sockets, no most-replayed fetch |
 | `launch` | no network or model work at launch, and the first frame no longer waits on the startup thread (it opens the keystore-backed stores, the source registry and the lossless sessions) |
-| `video` | songs only: the music video is never resolved, drawn or offered — the video engine wants no picture, resolves no stream and claims no surface; the player host reports no video support; the video choice is forced to audio-only; no video version is looked up. The audio-version swap (a video row playing its official audio release) is left alone |
+| `video` | songs only: the music video is never resolved, drawn or offered — the video engine wants no picture, resolves no stream and claims no surface; the player host reports no video support; the video choice is forced to audio-only; no video version is looked up; the unit test that asserted the old behaviour is deleted. The audio-version swap (a video row playing its official audio release) is left alone |
 | `canvas` | the animated cover (a looping video clip fetched per track) is forced off and its cache is never opened |
 | `images` | PNGs over 100 KB re-encoded as WebP |
 | `fonts` | variable axes pinned except weight, glyphs subset to Latin |

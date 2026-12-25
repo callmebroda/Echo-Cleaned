@@ -1387,6 +1387,32 @@ def _drop_region(s, start_pat, end_pat, what):
     return s[:m.start()] + s[end:]
 
 
+def _stub_body(s, signature, body, what):
+    """Replace the body of one function with `body`.
+
+    `signature` is the exact text of the declaration up to its opening brace,
+    or up to and including the '=' of an expression body. The body is taken to
+    run to the closing brace of the first braced block after the signature,
+    which covers both a `{ ... }` body and a one-liner like
+    `= withContext(Dispatchers.IO) { ... }`.
+    """
+    i = s.find(signature)
+    if i < 0:
+        raise RuleError(f"{what}: signature not found: {signature!r}")
+    if s.count(signature) != 1:
+        raise RuleError(f"{what}: signature matched {s.count(signature)} times")
+    j = i + len(signature)
+    brace = s.index("{", j)
+    close = match_brace(s, brace)
+    if signature.rstrip().endswith("="):
+        # An expression body is taken to be the braced block that follows it, so
+        # make sure that block did not run past the function into the next one.
+        if re.search(r"\n\s*(?:private |internal |public )?(?:suspend )?fun\s", s[j:close]):
+            raise RuleError(f"{what}: the body runs past the function")
+        return s[:i] + signature + " " + body + s[close + 1:]
+    return s[:i] + signature + " { " + body + " }" + s[close + 1:]
+
+
 def strip_music_recognition(root):
     """Remove music recognition end to end.
 
@@ -1570,6 +1596,136 @@ def strip_launch_warmups(root):
         raise RuleError(f"InnerTubeXResolver: warm-up launch matched {n} times")
     write(p, s2)
     log("launch", "InnerTubeXResolver.init no longer starts its player-config warm-up at launch")
+
+
+def strip_play_lag(root):
+    """Songs only: no video loaded or drawn at play, and a lighter first frame.
+
+    Echo plays a track through one audio player. Everything here is a *second*
+    player that sat on top of it:
+
+    * **The video.** The player's Video pill opened [PodcastVideoScreen], which
+      searched YouTube Music for an official music video of the track
+      (`findOfficialMusicVideoId`), resolved its video streams through InnerTube
+      and NewPipe (`resolveVideoTracks`) and played them on a second, silent
+      ExoPlayer. The provider answers nothing now, the screen builds no player
+      and closes itself, the pill says the video is unavailable, and the
+      unused background-video composable is gone. Audio playback and the
+      audio-version swap never went through any of this and are untouched.
+    * **The animated cover (Spotify Canvas).** A looping clip looked up over the
+      network for every track, fetched, decoded and drawn on another ExoPlayer
+      with a TextureView. Both preference keys that turn it on are forced off at
+      the source — the switches cannot turn it back on — and the composable that
+      drew the clip builds nothing.
+    * **The launch join.** Echo has none: `App.onCreate` reads the settings and
+      schedules local work, and no thread is waited on. The check in `verify`
+      pins that, so if upstream ever joins a startup thread the run stops here.
+
+    Read-ahead, the lossless/source probe and the sources are deliberately left
+    alone.
+    """
+    # ── the music video: never looked up, never resolved ────────────────
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/podcast/PodcastVideoProvider.kt")
+    s = read(p)
+    s = _stub_body(s, "  suspend fun findOfficialMusicVideoId(title: String, artist: String): "
+                     "String? =", "null", "PodcastVideoProvider.findOfficialMusicVideoId")
+    s = _stub_body(s, "  suspend fun resolveVideoTracks(videoId: String): "
+                     "List<VideoTrackOption> =", "emptyList()",
+                   "PodcastVideoProvider.resolveVideoTracks")
+    write(p, s)
+    prune_unused_imports(p)
+    log("video", "PodcastVideoProvider answers nothing: no music video is searched for and no "
+                 "video stream is resolved, so nothing can open a second player")
+
+    p = os.path.join(root,
+                     "app/src/main/kotlin/com/music/echo/ui/screens/podcast/PodcastVideoScreen.kt")
+    s = read(p)
+    s = _drop_fun(s, "private fun buildMediaSource(", "PodcastVideoScreen.buildMediaSource")
+    s = _stub_body(s, "fun PodcastVideoScreen(navController: NavController)",
+                   "navController.popBackStack()", "PodcastVideoScreen")
+    write(p, s)
+    prune_unused_imports(p)
+    log("video", "the video screen builds no ExoPlayer and no media source: it closes itself and "
+                 "playback stays with the audio player")
+
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/player/Player.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "                PlayerPillOption.VIDEO -> {\n"
+        "                  if (isLocalMedia) {\n"
+        "                    Toast.makeText(\n"
+        "                        context,\n"
+        '                        "Video unavailable for local tracks",\n'
+        "                        Toast.LENGTH_SHORT,\n"
+        "                      )\n"
+        "                      .show()\n"
+        "                  } else {\n"
+        '                    navController.navigate("podcast_video") { launchSingleTop = true }\n'
+        "                  }\n"
+        "                }\n"), (
+        "                PlayerPillOption.VIDEO -> {\n"
+        "                  // Songs only: no video stream is resolved, so there is nothing to\n"
+        "                  // play. The audio keeps going.\n"
+        '                  Toast.makeText(context, "Video unavailable", Toast.LENGTH_SHORT).show()\n'
+        "                }\n"), "the player's Video pill")
+    s = _drop_fun(s, "private fun BackgroundVideoView(", "BackgroundVideoView")
+    write(p, s)
+    log("video", "the Video pill no longer opens the video screen, and the unused background "
+                 "video player is deleted")
+
+    # ── the animated cover: off, and the player that drew it is inert ────
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/utils/DataStoreCompose.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "fun <T> rememberPreference(\n"
+        "  key: Preferences.Key<T>,\n"
+        "  defaultValue: T,\n"
+        "): MutableState<T> {\n"
+        "  val context = LocalContext.current\n"), (
+        "fun <T> rememberPreference(\n"
+        "  key: Preferences.Key<T>,\n"
+        "  defaultValue: T,\n"
+        "): MutableState<T> {\n"
+        "  // The animated cover (Spotify Canvas) is a looping video: looked up over the\n"
+        "  // network for every track, fetched, decoded and drawn on a second ExoPlayer.\n"
+        "  // It is off for good — the two keys that turn it on read false, and a write is\n"
+        "  // dropped, so no switch can turn it back on.\n"
+        "  if (key.name == echo.music.iad1tya.constants.CanvasThumbnailAnimationKey.name ||\n"
+        "    key.name == echo.music.iad1tya.constants.AlbumCanvasEnabledKey.name\n"
+        "  ) {\n"
+        "    return remember(key) {\n"
+        "      object : MutableState<T> {\n"
+        "        override var value: T\n"
+        "          get() = false as T\n"
+        "          set(_) {}\n"
+        "\n"
+        "        override fun component1() = value\n"
+        "\n"
+        "        override fun component2(): (T) -> Unit = { value = it }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  val context = LocalContext.current\n"), "rememberPreference canvas keys")
+    write(p, s)
+    log("canvas", "animated canvas forced off at the source: both keys read false and cannot be "
+                  "written, so no clip is looked up and the switch cannot turn it on")
+
+    p = os.path.join(root, "app/src/main/kotlin/com/music/echo/ui/player/CanvasArtworkPlayer.kt")
+    s = read(p)
+    s = _drop_fun(s, "private fun updateTextureTransform(", "updateTextureTransform")
+    s = _stub_body(s, (
+        "fun CanvasArtworkPlayer(\n"
+        "  primaryUrl: String?,\n"
+        "  fallbackUrl: String?,\n"
+        "  isPlaying: Boolean,\n"
+        "  clipStartMs: Long? = null,\n"
+        "  clipEndMs: Long? = null,\n"
+        "  modifier: Modifier = Modifier,\n"
+        ")"), "", "CanvasArtworkPlayer")
+    write(p, s)
+    prune_unused_imports(p)
+    log("canvas", "CanvasArtworkPlayer is empty: no clip is fetched and no second ExoPlayer or "
+                  "TextureView is built")
 
 
 def strip_ai_artwork(root):
@@ -2114,6 +2270,50 @@ def verify(root):
         check("no launch warm-up in InnerTubeXResolver",
               "warm(WARM_DELAY_MS)" not in read(itx))
 
+    # songs only: no music video is looked up, resolved, drawn or offered
+    pvp = os.path.join(src, "com/music/echo/podcast/PodcastVideoProvider.kt")
+    if os.path.exists(pvp):
+        t = read(pvp)
+        check("no music video is looked up for a song",
+              "suspend fun findOfficialMusicVideoId(title: String, artist: String): "
+              "String? = null" in t)
+        check("no video stream is resolved",
+              "suspend fun resolveVideoTracks(videoId: String): List<VideoTrackOption> = "
+              "emptyList()" in t)
+    pvs = os.path.join(src, "com/music/echo/ui/screens/podcast/PodcastVideoScreen.kt")
+    if os.path.exists(pvs):
+        t = read(pvs)
+        check("the video screen builds no player",
+              "fun PodcastVideoScreen(navController: NavController) { "
+              "navController.popBackStack() }" in t
+              and "ExoPlayer" not in t and "MediaItem" not in t)
+    plr = os.path.join(src, "com/music/echo/ui/player/Player.kt")
+    if os.path.exists(plr):
+        t = read(plr)
+        check("the Video pill opens no video",
+              '"podcast_video"' not in t and "BackgroundVideoView" not in t)
+
+    # the animated cover is a looping video: off, and nothing draws it
+    dsc = os.path.join(src, "com/music/echo/utils/DataStoreCompose.kt")
+    if os.path.exists(dsc):
+        t = read(dsc)
+        check("the animated canvas is forced off",
+              "key.name == echo.music.iad1tya.constants.CanvasThumbnailAnimationKey.name ||" in t
+              and "key.name == echo.music.iad1tya.constants.AlbumCanvasEnabledKey.name" in t
+              and "get() = false as T" in t and "set(_) {}" in t)
+    cap = os.path.join(src, "com/music/echo/ui/player/CanvasArtworkPlayer.kt")
+    if os.path.exists(cap):
+        t = read(cap)
+        check("no animated cover player is built",
+              "ExoPlayer" not in t and "TextureView" not in t
+              and "fun CanvasArtworkPlayer(" in t)
+
+    # launch: nothing is waited on before the first frame
+    on_create = app_kt.split("override fun onCreate()")[-1].split("private suspend fun")[0]
+    waited = [c for c in (".join()", "CountDownLatch", "runBlocking", ".await()")
+              if c in on_create]
+    check("launch does not wait on a startup thread", not waited, str(waited))
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -2150,7 +2350,7 @@ def strip(root):
                strip_manifest, strip_nav, strip_ai_hub, strip_ai_settings, strip_best_part,
                strip_settings_rows, strip_listen_together, strip_music_recognition,
                strip_launch_warmups, strip_onnx, strip_update_check, strip_cjk_romanizer,
-               strip_ai_artwork,
+               strip_ai_artwork, strip_play_lag,
                prune_unreferenced_icons, optimise_images, subset_fonts, install_workflow, write_readme,
                prune_dangling_imports,
                tidy_whitespace):

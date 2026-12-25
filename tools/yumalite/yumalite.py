@@ -399,6 +399,52 @@ def _swap_text(s, text, repl, what):
     return s.replace(text, repl, 1)
 
 
+def _stub_body(s, signature, body, what):
+    """Replace the body of one function with `body`.
+
+    `signature` is the exact text of the declaration up to its opening brace,
+    or up to and including the '=' of an expression body. The body runs to the
+    closing brace of the first braced block after the signature, which covers
+    both a `{ ... }` body and a one-liner like `= withContext(Dispatchers.IO)
+    { ... }`.
+    """
+    i = s.find(signature)
+    if i < 0:
+        raise RuleError(f"{what}: signature not found: {signature!r}")
+    if s.count(signature) != 1:
+        raise RuleError(f"{what}: signature matched {s.count(signature)} times")
+    j = i + len(signature)
+    brace = s.index("{", j)
+    close = match_brace(s, brace)
+    if signature.rstrip().endswith("="):
+        # An expression body is taken to be the braced block that follows it, so
+        # make sure that block did not run past the function into the next one.
+        if re.search(r"\n\s*(?:private |internal |public )?(?:suspend )?fun\s", s[j:close]):
+            raise RuleError(f"{what}: the body runs past the function")
+        return s[:i] + signature + " " + body + s[close + 1:]
+    return s[:i] + signature + " { " + body + " }" + s[close + 1:]
+
+
+def prune_unused_imports(path):
+    """Drop `import a.b.C` lines whose simple name is gone from the file."""
+    s = read(path)
+    lines = s.splitlines(keepends=True)
+    body = "".join(l for l in lines if not l.lstrip().startswith("import "))
+    out, dropped = [], 0
+    for l in lines:
+        st = l.strip()
+        m = re.match(r"import\s+([\w.]+)$", st)
+        if m and "*" not in st and " as " not in st:
+            name = m.group(1).rsplit(".", 1)[-1]
+            if not re.search(r"\b" + re.escape(name) + r"\b", body):
+                dropped += 1
+                continue
+        out.append(l)
+    if dropped:
+        write(path, "".join(out))
+    return dropped
+
+
 def strip_music_recognition(root):
     """Remove music recognition end to end.
 
@@ -955,6 +1001,130 @@ def write_report(root, sha, started):
 # verify
 # --------------------------------------------------------------------------
 
+def strip_play_lag(root):
+    """Songs only: no video loaded or drawn at play, and a lighter first frame.
+
+    Yuma plays a track through one audio player. Everything here is a *second*
+    player that sat on top of it:
+
+    * **The music video.** `MusicVideoResolver` looked the track up on YouTube
+      Music's /next to find its music-video counterpart, `rememberResolvedTrackVideo`
+      resolved that video's streams through InnerTube, and `YouTubeVideoSession`
+      built a second ExoPlayer for it and drove it behind the audio. The
+      resolver answers nothing, the per-track resolver returns an empty state (so
+      no surface, toggle or fullscreen is offered), the session builds no player
+      and video mode no longer opens. Audio playback and the audio-version swap
+      are untouched: they never went through any of this.
+    * **The animated cover (Canvas).** A looping clip looked up, downloaded and
+      decoded per track and drawn on another ExoPlayer. The switch that turns it
+      on is forced off at the source — it cannot be turned back on — and the
+      cache is never opened at launch, so no clip is fetched and no disk index
+      is read.
+    * **The launch join.** Yuma has none: `App.onCreate` initialises the cipher,
+      the canvas provider and the preferences, then launches its deferred work
+      on a scope; no thread is waited on. The check in `verify` pins that, so if
+      upstream ever joins a startup thread the run stops here.
+
+    Read-ahead, the lossless/source probe and the sources are deliberately left
+    alone.
+    """
+    # ── the music video: never looked up, never resolved, never drawn ───
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/playback/video/"
+                           "MusicVideoResolver.kt")
+    s = read(p)
+    s = _stub_body(s, (
+        "    suspend fun resolveMusicVideo(\n"
+        "        songId: String,\n"
+        "        title: String,\n"
+        "        artists: List<String>,\n"
+        "        durationSec: Int?,\n"
+        "    ): ResolvedMusicVideoCounterpart? ="), "null",
+                   "MusicVideoResolver.resolveMusicVideo")
+    write(p, s)
+    log("video", "MusicVideoResolver answers null without a /next lookup: no track is matched "
+                 "to a music video")
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/player/video/"
+                           "TrackVideoResolver.kt")
+    s = read(p)
+    s = _stub_body(s, (
+        "internal fun rememberResolvedTrackVideo(\n"
+        "    state: PlayerUiState,\n"
+        "    forceTrackEnabled: Boolean = false,\n"
+        "): ResolvedTrackVideo"), "return ResolvedTrackVideo()",
+                   "rememberResolvedTrackVideo")
+    write(p, s)
+    prune_unused_imports(p)
+    log("video", "rememberResolvedTrackVideo returns an empty state: no video stream is resolved "
+                 "and no track offers a video surface or toggle")
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/playback/video/"
+                           "YouTubeVideoSession.kt")
+    s = read(p)
+    s = _stub_body(s, "    fun load(streams: VideoStreams, quality: VideoQuality, autoCap: Int, "
+                      "startMs: Long)", "return", "YouTubeVideoSession.load")
+    write(p, s)
+    log("video", "YouTubeVideoSession.load is a no-op: no second ExoPlayer is built for a video "
+                 "and no video surface is prepared")
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/playback/video/"
+                           "YouTubeVideoModeState.kt")
+    s = read(p)
+    s = _stub_body(s, "    fun enterFullscreen()", "", "YouTubeVideoModeState.enterFullscreen")
+    write(p, s)
+    log("video", "video mode no longer opens: no fullscreen video surface is shown")
+
+    # ── the animated cover: off, and its cache never opened ─────────────
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/utils/DataStore.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "fun <T> rememberPreference(\n"
+        "    key: Preferences.Key<T>,\n"
+        "    defaultValue: T,\n"
+        "): MutableState<T> {\n"
+        "    if (LocalInspectionMode.current) {\n"), (
+        "fun <T> rememberPreference(\n"
+        "    key: Preferences.Key<T>,\n"
+        "    defaultValue: T,\n"
+        "): MutableState<T> {\n"
+        "    // The animated cover (Canvas) is a looping video: looked up, downloaded and\n"
+        "    // decoded for every track, then drawn on a second ExoPlayer. It is off for\n"
+        "    // good — the switch that turns it on reads false and cannot be written, so\n"
+        "    // no clip is fetched and none is played.\n"
+        "    if (key.name == re.muwmix.yuma.constants.ArchiveTuneCanvasKey.name) {\n"
+        "        return remember(key) {\n"
+        "            object : MutableState<T> {\n"
+        "                override var value: T\n"
+        "                    get() = false as T\n"
+        "                    set(_) {}\n"
+        "\n"
+        "                override fun component1() = value\n"
+        "\n"
+        "                override fun component2(): (T) -> Unit = { value = it }\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    if (LocalInspectionMode.current) {\n"), "rememberPreference canvas key")
+    write(p, s)
+    log("canvas", "animated canvas forced off at the source: the switch reads false and cannot be "
+                  "turned back on, so no clip is looked up or drawn")
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/player/"
+                           "CanvasArtworkPlaybackCache.kt")
+    s = read(p)
+    s = _stub_body(s, "    fun init(context: Context)", "", "CanvasArtworkPlaybackCache.init")
+    write(p, s)
+    log("canvas", "CanvasArtworkPlaybackCache.init is a no-op: its disk index is never opened at "
+                  "launch, and a lookup finds no directory to read")
+
+    p = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/App.kt")
+    s = read(p)
+    s = _drop_lines(s, "CanvasArtworkPlaybackCache.init(this)", "canvas cache init call")
+    write(p, s)
+    prune_unused_imports(p)
+    log("launch", "the canvas cache is not opened at launch")
+
+
 def verify(root):
     ok, bad = [], []
 
@@ -1079,6 +1249,60 @@ def verify(root):
               "fun initialize(context: Context) {\n        appContext = context.applicationContext"
               in t and "WebView(" not in t.split("fun initialize(")[1][:200])
 
+    # songs only: no music video is matched, resolved, drawn or offered
+    mvr = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/playback/video/"
+                             "MusicVideoResolver.kt")
+    if os.path.exists(mvr):
+        t = read(mvr)
+        check("no track is matched to a music video",
+              ": ResolvedMusicVideoCounterpart? = null" in t
+              and "/next" not in t.split("resolveUncoalesced(")[0])
+    tvr = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/player/video/"
+                             "TrackVideoResolver.kt")
+    if os.path.exists(tvr):
+        t = read(tvr)
+        check("no video stream is resolved for a track",
+              "): ResolvedTrackVideo { return ResolvedTrackVideo() }" in t
+              and "resolveYouTubeVideoStreams" not in t)
+    yvs = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/playback/video/"
+                             "YouTubeVideoSession.kt")
+    if os.path.exists(yvs):
+        t = read(yvs)
+        check("the video session builds no player",
+              "fun load(streams: VideoStreams, quality: VideoQuality, autoCap: Int, "
+              "startMs: Long) { return }" in t
+              and "fun buildPlayer()" in t and "ExoPlayer.Builder" not in t.split("fun load(")[1][:400])
+    vms = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/playback/video/"
+                             "YouTubeVideoModeState.kt")
+    if os.path.exists(vms):
+        check("video mode never opens",
+              "fun enterFullscreen() {  }" in read(vms))
+
+    # the animated cover is a looping video: off, and its cache never opened
+    ds = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/utils/DataStore.kt")
+    if os.path.exists(ds):
+        t = read(ds)
+        check("the animated canvas is forced off",
+              "if (key.name == re.muwmix.yuma.constants.ArchiveTuneCanvasKey.name) {" in t
+              and "get() = false as T" in t and "set(_) {}" in t)
+    cc = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/ui/player/"
+                            "CanvasArtworkPlaybackCache.kt")
+    if os.path.exists(cc):
+        t = read(cc)
+        check("the canvas cache is never opened",
+              "fun init(context: Context) {  }" in t
+              and "loadFromDisk()" not in t.split("fun init(")[1][:80])
+    app_kt = os.path.join(root, "app/src/main/kotlin/re/muwmix/yuma/App.kt")
+    if os.path.exists(app_kt):
+        t = read(app_kt)
+        check("launch does not open the canvas cache",
+              "CanvasArtworkPlaybackCache.init(" not in t)
+        # launch: nothing is waited on before the first frame
+        on_create = t.split("override fun onCreate()")[-1].split("override fun onTrimMemory")[0]
+        waited = [c for c in (".join()", "CountDownLatch", "runBlocking", ".await()")
+                  if c in on_create]
+        check("launch does not wait on a startup thread", not waited, str(waited))
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -1106,7 +1330,7 @@ def fetch(dest, ref):
 def strip(root):
     for fn in (strip_settings, strip_app_gradle, promote_foss_sourceset, disable_ai_and_together,
                delete_ai_and_together, patch_ai_call_sites, strip_music_recognition,
-               neutralise_launch_work,
+               neutralise_launch_work, strip_play_lag,
                strip_foreign_abis, strip_resources, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
