@@ -53,12 +53,21 @@ The rules are audited against the upstream tag named in the build; when a new
 upstream release arrives, the workflow's `check` job picks it up and the first
 thing that moved fails loudly.
 
-The baseline profile is left exactly as upstream ships it. Builds 10 and 11
-rewrote `app/src/main/baseline-prof.txt` into wildcard rules over two dozen
-packages; build 11 — the first build whose rules matched a method — measured
-worse than build 9 on the same trace (app CPU 30.49 s against 26.90 s, Jit
-thread pool 9.16 s against 8.91 s, main thread 7.88 s against 6.82 s), so the
-rule is gone and a verify check holds the file to upstream's own three rules.
+The baseline profile is narrow: `app/src/main/baseline-prof.txt` holds one rule,
+`HSPLcom/music/laya/**->**(**)**`, the app's own package and nothing else.
+Builds 10 and 11 rewrote the file into wildcard rules over two dozen packages
+(Compose, Media3, coroutines, Ktor/OkHttp, the Kotlin stdlib, Coil ...), and
+build 11 — the first build whose rules matched a method — measured worse than
+build 9 on the same trace (app CPU 30.49 s against 26.90 s, Jit thread pool
+9.16 s against 8.91 s, main thread 7.88 s against 6.82 s), so build 12 reverted
+it. Build 16 is the narrow retry: the app's package only, in the correct
+`[flags]Lclass;->name(params)return` form (the trailing `**` is the return
+type). Two of upstream's three lines are dropped on purpose: Kizzy (Discord
+RPC, built only when a Discord token is configured in the player) and the
+`Lcom/music/laya/**;` startup class rule (which preloads all 2,340 of the
+app's own classes at startup). InnerTubeX is not on the launch path either.
+Libraries ship their own profiles and AGP merges them, so nothing here
+wildcards a library. Five verify checks hold the file to that.
 
 Laya compiles C++ through `externalNativeBuild`, so the workflow installs the NDK and CMake —
 something the Echo pipeline never needed.

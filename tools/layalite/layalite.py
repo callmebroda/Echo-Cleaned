@@ -20,13 +20,16 @@ import time
 UPSTREAM = "https://github.com/impin2rex/Laya.git"
 APP_ID = "com.broda.laya"
 
-# Upstream's app/src/main/baseline-prof.txt, rule for rule. Nothing here rewrites
-# it: build 10 added a profile rule that replaced these twelve lines with wildcard
-# rules over two dozen packages, and build 11 — the first build whose rules
-# actually matched a method — measured worse than build 9 on the same trace
-# (30.49 s of app CPU against 26.90 s, Jit thread pool 9.16 s against 8.91 s,
-# RenderThread 2.74 s against 1.96 s). The file is shipped as upstream wrote it,
-# and the verify check below holds it there.
+# The narrow baseline profile, rule for rule: the app's own package and nothing
+# else. See strip_baseline_profile below for why the two other rules upstream
+# ships are not here, and for what builds 10 and 11 did instead.
+NARROW_BASELINE_RULES = [
+    "HSPLcom/music/laya/**->**(**)**",
+]
+
+# Upstream's app/src/main/baseline-prof.txt, rule for rule. Kept as the thing
+# the narrow profile is measured against: the verify checks assert the shipped
+# file is strictly narrower than this, not equal to it.
 UPSTREAM_BASELINE_RULES = [
     "HSPLcom/music/laya/**->**(**)**",
     "HSPLcom/my/kizzy/**->**(**)**",
@@ -230,6 +233,76 @@ def strip_app_gradle(root):
         write(p, s)
         log("gradle", f"single variant, arm64-v8a only, applicationId {APP_ID}, debug-signed release")
 
+
+# --------------------------------------------------------------------------
+# baseline profile
+# --------------------------------------------------------------------------
+
+def strip_baseline_profile(root):
+    """Write the narrow baseline profile: the app's own package, and nothing else.
+
+    A baseline profile rule is `[flags][class descriptor]->[method signature]`,
+    where the signature carries its return type: `->name(params)return`. The
+    class descriptor starts with `L`, so a method rule's flags run straight into
+    it — `HSPLcom/music/laya/**->**(**)**` is `H`, `S`, `P` flags, then the
+    descriptor `Lcom/music/laya/**;` with its method wildcard `**(**)**`.
+    Upstream's own rule is that same line, and it does match: the profile in the
+    build-15 APK carries 13,031 hot methods from `com/music/laya`.
+
+    What this rule does NOT do is repeat build 11. Build 10 rewrote the file
+    into wildcard rules over two dozen packages — Compose, Media3, coroutines,
+    serialization, Ktor/OkHttp/okio, the Kotlin stdlib, Coil — and build 11
+    fixed the return-type wildcard so those rules actually matched a method.
+    Build 11 then measured worse than build 9 on the same trace (total app CPU
+    30.49 s against 26.90 s, Jit thread pool 9.16 s against 8.91 s, main thread
+    7.88 s against 6.82 s, RenderThread 2.74 s against 1.96 s): AOT compiling
+    whole libraries made a bigger, colder code image to fault in than the launch
+    itself was hot. Libraries already ship their own profiles and AGP merges
+    them, so wildcarding them here bought nothing and cost that. So the narrow
+    profile is the app's own package only.
+
+    Two lines of upstream's file are dropped on purpose:
+
+    * `HSPLcom/my/kizzy/**->**(**)**`. Kizzy is the Discord RPC client. It is
+      constructed in PlaybackService only when a Discord token is configured
+      (DiscordRPC.kt, `DiscordRPC(this@PlaybackService, token)` in the
+      PlaybackService token collector), which is a settings screen and a
+      playback start, not the cold-launch path. Its 491 methods stay
+      JIT-compiled until the listener turns Discord presence on.
+    * `Lcom/music/laya/**;`. A class rule says "load and pre-allocate this class
+      at startup"; as a wildcard over the app's package it asks ART to preload
+      all 2,340 of the app's own classes before the first frame, which is the
+      opposite of narrow. The method rule above is what makes the launch's own
+      code AOT-compiled; the class rule only adds startup work.
+
+    InnerTubeX (`com/metrolist/innertubex`) is not here either: it does not
+    warm up at launch (see the verify check "InnerTubeX does not warm up at
+    launch"), and its 6,634 methods are in none of the shipped profiles.
+    """
+    p = os.path.join(root, "app/src/main/baseline-prof.txt")
+    if not os.path.exists(p):
+        raise RuleError("app/src/main/baseline-prof.txt is missing")
+    head = """\
+# Laya Cleaned's baseline profile: the app's own code, and nothing else.
+#
+# One wildcard rule over com/music/laya. A rule is
+# `[flags]Lclass;->name(params)return`, and the trailing `**` is the return
+# type, so this matches every method of every class in the app's package. The
+# flags are H (hot), S (startup) and P (post-startup).
+#
+# Only the app's package: Compose, Media3, coroutines, OkHttp/Ktor, Coil and
+# the Kotlin stdlib ship their own profiles and AGP merges them in, so a
+# wildcard over them here would only add ahead-of-time work — build 11 did
+# exactly that and measured slower than the build before it.
+#
+# Not Kizzy (Discord RPC, built when a token is configured in the player) and
+# not InnerTubeX (it does not warm up at launch). No class rule either: a
+# class rule preloads at startup, and the whole app's package is not the
+# startup path.
+"""
+    write(p, head + "\n".join(NARROW_BASELINE_RULES) + "\n")
+    log("profile", "the baseline profile is the app's own package only: one rule, "
+                   "no library wildcards, no Kizzy, no startup class rule")
 
 
 def strip_liquid_glass(root):
@@ -3940,18 +4013,39 @@ def verify(root):
     check("no abi splits", "isUniversalApk" not in g)
     check("release is signed", 'signingConfig = signingConfigs.getByName("debug")' in g)
 
-    # ── the baseline profile is upstream's own ──
+    # ── the baseline profile is the narrow one: the app's own package ──
     # Builds 10 and 11 rewrote app/src/main/baseline-prof.txt into wildcard rules
-    # over two dozen packages. Build 11 measured worse than build 9 on the same
-    # trace (30.49 s of app CPU against 26.90 s), so the file is left exactly as
-    # upstream ships it and this check keeps it that way.
+    # over two dozen packages, and build 11 — the first build whose rules matched
+    # a method — measured worse than build 9 on the same trace (30.49 s of app
+    # CPU against 26.90 s). Build 16 writes a narrow profile instead: one
+    # wildcard rule over com/music/laya, in the correct syntax, and nothing
+    # from a library. These checks hold it there.
     bp = os.path.join(root, "app/src/main/baseline-prof.txt")
     check("the baseline profile exists", os.path.exists(bp))
     if os.path.exists(bp):
         rules = [l.strip() for l in read(bp).splitlines()
                  if l.strip() and not l.strip().startswith("#")]
-        check("the baseline profile is upstream's, not rewritten",
-              rules == UPSTREAM_BASELINE_RULES, str(rules))
+        check("the baseline profile is the narrow one: the app's own package only",
+              rules == NARROW_BASELINE_RULES, str(rules))
+        # A rule is [flags]Lclass;->name(params)return. The trailing wildcard is
+        # the return type; without it the rule matches no method at all, which
+        # is the bug build 11 fixed.
+        well_formed = re.compile(r"^[HSP]+L[a-z0-9_]+(/[a-z0-9_]+)*/\*\*->\*\*\(\*\*\)\*\*$")
+        check("every baseline profile rule carries its return-type wildcard",
+              bool(rules) and all(well_formed.match(r) for r in rules), str(rules))
+        check("every baseline profile wildcard rule targets the app's own package",
+              bool(rules) and all(r.startswith("HSPLcom/music/laya/") for r in rules),
+              str(rules))
+        check("the baseline profile names no library package",
+              not [r for r in rules
+                   if re.search(r"androidx/|com/google/|okhttp3/|okio/|io/ktor/|"
+                                r"kotlin/|kotlinx/|coil3/|com/my/kizzy/|"
+                                r"com/metrolist/|dev/chrisbanes/", r)], str(rules))
+        check("the baseline profile is narrower than upstream's",
+              set(rules) <= set(UPSTREAM_BASELINE_RULES)
+              and len(rules) < len(UPSTREAM_BASELINE_RULES), str(rules))
+        check("the baseline profile has no startup class rule",
+              not [r for r in rules if "->" not in r], str(rules))
 
     # ── liquid glass is off for good ──
     _lg = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/"
@@ -4656,7 +4750,7 @@ def fetch(dest, ref):
 
 
 def strip(root):
-    for fn in (strip_settings, strip_app_gradle, strip_liquid_glass, unlock_dolby, strip_update_check,
+    for fn in (strip_settings, strip_app_gradle, strip_baseline_profile, strip_liquid_glass, unlock_dolby, strip_update_check,
                neutralise_launch_work, strip_music_recognition, strip_cast_and_wear,
                strip_ui_entry_points,
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
