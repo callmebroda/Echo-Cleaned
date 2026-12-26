@@ -36,9 +36,22 @@ python3 layalite.py verify --dest ./x
 | `cache` | the audio cache limit goes down to 256 MB (default stays 512 MB): `MIN_CACHE_LIMIT_BYTES` is the floor in `clampCacheLimit` and the settings slider, and `AudioCache`'s evictor follows the setting and evicts down to it at once |
 | `images` | PNGs over 100 KB re-encoded as WebP |
 | `fonts` | variable axes pinned except weight, glyphs subset to Latin |
+| `presence` | the public "apps open right now" heartbeat no longer runs at launch. `AndroidPresence.install` only records the application; the prefs read, the lifecycle observer and the first POST wait for `AndroidPresence.start()`, which the first gesture on the window (`MainActivity.onUserInteraction`) or the first track that plays calls. A cold start sends nothing. The count itself is untouched: a listener who is using Laya still counts, and the close POST still goes when the app leaves the screen |
 | `ci` | `build-laya.yml`, triggered by `laya-v*` tags or manually |
 
 ## Notes
+
+Every anchor a rule depends on is asserted. A rule that no longer finds what it
+was written against raises `RuleError` and the run stops with
+`STRIP FAILED: <what>` and exit status 2 — it never leaves a patch silently
+unapplied, because a build that quietly kept a feature is worse than a build
+that did not happen. `verify` holds the other half: every check asserts the
+post-condition the rule wrote (and that the file it is about is still there,
+`REQUIRED_FILES`), so a check cannot pass merely because its target moved.
+
+The rules are audited against the upstream tag named in the build; when a new
+upstream release arrives, the workflow's `check` job picks it up and the first
+thing that moved fails loudly.
 
 The baseline profile is left exactly as upstream ships it. Builds 10 and 11
 rewrote `app/src/main/baseline-prof.txt` into wildcard rules over two dozen

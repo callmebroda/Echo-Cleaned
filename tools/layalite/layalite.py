@@ -47,8 +47,17 @@ class RuleError(Exception):
 
 
 def read(p):
-    with open(p, encoding="utf-8") as f:
-        return f.read()
+    """Read a file a rule expects to be there.
+
+    A rule that reads a file upstream has renamed or moved used to die on a bare
+    FileNotFoundError from somewhere in the middle of the pipeline. It is the same
+    failure, said plainly: the anchor is gone and the rule has to be re-audited.
+    """
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        raise RuleError(f"expected file not found (upstream moved or renamed it?): {p}")
 
 
 def write(p, s):
@@ -134,6 +143,16 @@ def delete_path(root, rel):
     return True
 
 
+def delete_required(root, rel, what):
+    """Delete something a rule has to remove; a missing one means upstream moved it.
+
+    `if delete_path(...)` alone turns a rename upstream into a silent no-op, and
+    the verify check that looks for the file is gone with it.
+    """
+    if not delete_path(root, rel):
+        raise RuleError(f"{what}: expected {rel} to exist (upstream moved or renamed it?)")
+
+
 # --------------------------------------------------------------------------
 # rules
 # --------------------------------------------------------------------------
@@ -145,12 +164,13 @@ def strip_settings(root):
     dropped = []
     for mod in (":desktopUi", ":desktopApp", ":tv", ":wearos"):
         pat = re.compile(r'\n *include\("%s"\)' % re.escape(mod))
-        if pat.search(s):
-            s = pat.sub("", s)
-            dropped.append(mod)
-    if dropped:
-        write(p, s)
-        log("modules", f"removed from the build: {', '.join(dropped)}")
+        n = len(pat.findall(s))
+        if n != 1:
+            raise RuleError(f"settings.gradle.kts: expected 1 include(\"{mod}\"), found {n}")
+        s = pat.sub("", s)
+        dropped.append(mod)
+    write(p, s)
+    log("modules", f"removed from the build: {', '.join(dropped)}")
 
 
 
@@ -164,11 +184,12 @@ def filter_locales(root):
     p = os.path.join(root, "app/build.gradle.kts")
     s = read(p)
     if "localeFilters" in s:
-        return
-    s2 = re.sub(r"(\n *compileSdk = \d+\n)",
-                r'\1    androidResources { localeFilters += listOf("en") }\n', s, count=1)
-    if s2 == s:
-        raise RuleError("compileSdk anchor not found for locale filter")
+        raise RuleError("app/build.gradle.kts already has a localeFilters entry: upstream "
+                        "added one, so this rule has to be re-audited")
+    s2, n = re.subn(r"(\n *compileSdk = \d+\n)",
+                    r'\1    androidResources { localeFilters += listOf("en") }\n', s)
+    if n != 1:
+        raise RuleError(f"compileSdk anchor for the locale filter matched {n} times, expected 1")
     write(p, s2)
     log("res", "locale filter: en only in resources.arsc")
 
@@ -183,12 +204,13 @@ def strip_app_gradle(root):
                    f'applicationId = "{APP_ID}"', s)
     if n != 1:
         raise RuleError(f"applicationId anchor matched {n} times")
-    s = re.sub(r'\n *applicationId = "com\.dev\.laya"', "", s)
+    s = sub_once(s, r'\n *applicationId = "com\.dev\.laya"', "",
+                 "the dev flavor's applicationId")
 
     # one variant: drop the dev/prod dimension
-    s = re.sub(r"\n *// applicationId can only be overridden per flavor[^\n]*\n"
-               r"(?: *//[^\n]*\n)*", "\n", s)
-    s = re.sub(r"\n *flavorDimensions \+= [^\n]*", "", s)
+    s = sub_once(s, r"\n *// applicationId can only be overridden per flavor[^\n]*\n"
+                    r"(?: *//[^\n]*\n)*", "\n", "the flavor comment block")
+    s = sub_once(s, r"\n *flavorDimensions \+= [^\n]*", "", "flavorDimensions")
     s = drop_block(s, r"productFlavors\s*\{", "productFlavors")
 
     # arm64 only: replace the split block with a filter
@@ -283,8 +305,6 @@ def unlock_dolby(root):
 def strip_update_check(root):
     """Stop the in-app updater from calling GitHub releases."""
     p = os.path.join(root, "app/src/main/java/com/music/laya/data/AppUpdateChecker.kt")
-    if not os.path.exists(p):
-        return
     s = read(p)
     head = "suspend fun check() = withContext(Dispatchers.IO) {"
     start = s.find(head)
@@ -294,8 +314,8 @@ def strip_update_check(root):
     end = match_brace(s, brace) + 1
     s = s[:start] + head + " runCatching { } }" + s[end:]
     # the endpoint constant goes with it
-    s = re.sub(r"\n *private const val LATEST_RELEASE_URL =\s*\n?\s*"
-               r'"https://api\.github\.com[^"]*"\n', "\n", s)
+    s = sub_once(s, r"\n *private const val LATEST_RELEASE_URL =\s*\n?\s*"
+                    r'"https://api\.github\.com[^"]*"\n', "\n", "the releases endpoint constant")
     write(p, s)
     log("updates", "GitHub release check neutralised (no outbound request)")
 
@@ -374,23 +394,20 @@ def neutralise_launch_work(root):
     # Listen Together's init stays: it sets the host the rest of the object reads,
     # so dropping the call made every later use throw. Its network work goes instead.
     p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/listentogether/ListenTogether.kt")
-    if os.path.exists(p):
-        t = read(p)
-        t = sub_once(t, r"\n[ \t]*startHealthMonitor\(\)", "", "ListenTogether.startHealthMonitor")
-        t = sub_once(t, r"\n[ \t]*refreshServerHealth\(showChecking = true\)", "", "ListenTogether.refreshServerHealth")
-        t = sub_once(t, r"\n[ \t]*releaseStaleSlot\(code, saved\)", "", "ListenTogether.releaseStaleSlot")
-        write(p, t)
-        log("launch", "ListenTogether.init no longer probes or releases a slot at launch")
+    t = read(p)
+    t = sub_once(t, r"\n[ \t]*startHealthMonitor\(\)", "", "ListenTogether.startHealthMonitor")
+    t = sub_once(t, r"\n[ \t]*refreshServerHealth\(showChecking = true\)", "", "ListenTogether.refreshServerHealth")
+    t = sub_once(t, r"\n[ \t]*releaseStaleSlot\(code, saved\)", "", "ListenTogether.releaseStaleSlot")
+    write(p, t)
+    log("launch", "ListenTogether.init no longer probes or releases a slot at launch")
 
     # And the AI blocklist's warm-up is a no-op for any caller that still asks for it.
     p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt")
-    if os.path.exists(p):
-        s = read(p)
-        s = sub_once(s, r"fun warmUp\(\) \{\n[ \t]*scope\.launch \{ runCatching \{ load\(\) \} \}\n[ \t]*\}",
-                     "fun warmUp() {\n    }", "AiSongs.warmUp body")
-        write(p, s)
-        log("launch", "AiSongs.warmUp() is a no-op")
-
+    s = read(p)
+    s = sub_once(s, r"fun warmUp\(\) \{\n[ \t]*scope\.launch \{ runCatching \{ load\(\) \} \}\n[ \t]*\}",
+                 "fun warmUp() {\n    }", "AiSongs.warmUp body")
+    write(p, s)
+    log("launch", "AiSongs.warmUp() is a no-op")
 
 ONNX_BEAT_STUB = '''package com.music.laya.playback.smart
 
@@ -514,14 +531,15 @@ def strip_onnx_runtime(root):
     """
     for mod in ("app", "shared", "desktopApp"):
         f = os.path.join(root, mod, "build.gradle.kts")
-        if not os.path.exists(f):
-            continue
         t = read(f)
-        t2 = re.sub(r"\n[ \t]*[A-Za-z]+\(" + r'"com\.microsoft\.onnxruntime[^\n]*', "", t)
-        t2 = re.sub(r"\n[ \t]*val onnxRuntimeVersion = [^\n]*", "", t2)
-        if t2 != t:
-            write(f, t2)
-            log("onnx", f"dropped the onnxruntime dependency from :{mod}")
+        t2, n = re.subn(r"\n[ \t]*[A-Za-z]+\(" + r'"com\.microsoft\.onnxruntime[^\n]*', "", t)
+        if n == 0:
+            raise RuleError(f"onnx: no onnxruntime dependency found in :{mod}")
+        t2 = sub_once(t2, r"\n[ \t]*val onnxRuntimeVersion = [^\n]*", "",
+                      f"onnxRuntimeVersion in :{mod}") \
+            if "onnxRuntimeVersion" in t2 else t2
+        write(f, t2)
+        log("onnx", f"dropped the onnxruntime dependency from :{mod}")
 
     base = "shared/src/jvmSharedMain/kotlin/com/music/laya/playback"
     for rel, body in (
@@ -536,8 +554,9 @@ def strip_onnx_runtime(root):
         log("onnx", f"stubbed {rel.split('/')[-1]} (no ai.onnxruntime)")
 
     # The desktop test opened the beat model with ONNX Runtime directly.
-    if delete_path(root, "desktopApp/src/test/kotlin/com/music/laya/desktop/DesktopBeatModelTest.kt"):
-        log("onnx", "deleted DesktopBeatModelTest.kt")
+    delete_required(root, "desktopApp/src/test/kotlin/com/music/laya/desktop/DesktopBeatModelTest.kt",
+                    "onnx")
+    log("onnx", "deleted DesktopBeatModelTest.kt")
 
 
 def strip_ai_stack(root):
@@ -674,8 +693,8 @@ def strip_music_recognition(root):
         "app/src/main/res/drawable/ic_shortcut_recognize.xml",
         "app/src/main/res/drawable/ic_shortcut_recognize_foreground.xml",
     ):
-        if delete_path(root, rel):
-            log("recognition", f"deleted {rel.split('/')[-1]}")
+        delete_required(root, rel, "recognition")
+        log("recognition", f"deleted {rel.split('/')[-1]}")
     log("recognition", "Shazam client, signature generator, microphone capture and screen deleted")
 
     # The route itself.
@@ -870,10 +889,10 @@ def strip_ui_entry_points(root):
         "            },\n"), "player onListenTogether callback")
     s = _drop_lines(s, "onListenTogether = { navigator.push(AppRoute.ListenTogether) },",
                     "settings onListenTogether callback")
-    s = s.replace("navigator.reset(AppRoute.Settings, AppRoute.ListenTogether)",
-                  "navigator.reset(AppRoute.Settings)")
-    s = s.replace("navigator.pushAll(AppRoute.Settings, AppRoute.ListenTogether)",
-                  "navigator.pushAll(AppRoute.Settings)")
+    s = _swap_text(s, "navigator.reset(AppRoute.Settings, AppRoute.ListenTogether)",
+                   "navigator.reset(AppRoute.Settings)", "the Listen Together reset")
+    s = _swap_text(s, "navigator.pushAll(AppRoute.Settings, AppRoute.ListenTogether)",
+                   "navigator.pushAll(AppRoute.Settings)", "the Listen Together pushAll")
     if "AppRoute.ListenTogether" in s:
         raise RuleError("AppRoute.ListenTogether still referenced in MainActivity.kt")
     write(p, s)
@@ -882,11 +901,10 @@ def strip_ui_entry_points(root):
     # The callback argument is gone from the call above, so the parameter gets a
     # default instead of being required.
     p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/player/NowPlayingScreen.kt")
-    if os.path.exists(p):
-        t = read(p)
-        t = sub_once(t, r"\n    onListenTogether: \(\) -> Unit,", "\n    onListenTogether: () -> Unit = {},",
-                     "NowPlayingScreen onListenTogether default")
-        write(p, t)
+    t = read(p)
+    t = sub_once(t, r"\n    onListenTogether: \(\) -> Unit,", "\n    onListenTogether: () -> Unit = {},",
+                 "NowPlayingScreen onListenTogether default")
+    write(p, t)
 
     # The settings rows.
     p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
@@ -924,8 +942,6 @@ def strip_ui_entry_points(root):
     for rel in ("sharedUi/src/commonMain/composeResources/values/strings.xml",
                 "app/src/main/res/values/strings.xml"):
         p = os.path.join(root, rel)
-        if not os.path.exists(p):
-            continue
         t = read(p)
         t = _drop_lines(t, '<string name="show_best_part">', f"{rel} show_best_part")
         t = _drop_lines(t, '<string name="show_best_part_subtitle">',
@@ -1798,9 +1814,8 @@ def strip_liked_music_walk(root):
                  "token: the helper, its job and its cancels are gone")
 
     # The unit test asserts the loop pages to exhaustion; the loop is gone.
-    rel = "app/src/test/java/com/music/laya/LikedMusicSyncTest.kt"
-    if delete_path(root, rel):
-        log("alloc", "the Liked Music sync unit test goes with the walk it tested")
+    delete_required(root, "app/src/test/java/com/music/laya/LikedMusicSyncTest.kt", "alloc")
+    log("alloc", "the Liked Music sync unit test goes with the walk it tested")
 
 
 def strip_launch_lyrics(root):
@@ -2612,15 +2627,21 @@ def strip_cast_and_wear(root):
                "installer's ADB client with them")
 
     # ── the dependency, in every module that declares it ────────────────
-    for mod in ("app", "tv", "wearos"):
+    # :app's two went with the blocks above. The TV and watch modules declare
+    # their own, and a rename there would quietly leave Play services in.
+    for mod in ("tv", "wearos"):
         f = os.path.join(root, mod, "build.gradle.kts")
-        if not os.path.exists(f):
-            continue
         t = read(f)
-        t2 = re.sub(r'\n[ \t]*[a-z]*[Ii]mplementation\("com\.google\.android\.gms:[^\n]*', "", t)
-        if t2 != t:
-            write(f, t2)
-            log("gms", f"dropped the play-services dependency from :{mod}")
+        t2, n = re.subn(r'\n[ \t]*[a-z]*[Ii]mplementation\("com\.google\.android\.gms:[^\n]*', "", t)
+        if n != 1:
+            raise RuleError(f"gms: expected 1 play-services dependency in :{mod}, found {n}")
+        write(f, t2)
+        log("gms", f"dropped the play-services dependency from :{mod}")
+    left = [mod for mod in sorted(os.listdir(root))
+            if os.path.exists(os.path.join(root, mod, "build.gradle.kts"))
+            and "com.google.android.gms" in read(os.path.join(root, mod, "build.gradle.kts"))]
+    if left:
+        raise RuleError(f"gms: play-services is still declared in {', '.join(left)}")
 
     # ── the source that spoke to Play services ──────────────────────────
     for rel in (
@@ -3740,11 +3761,176 @@ def strip_launch_reads(root):
                  "not on the main thread at launch")
 
 
+def strip_presence_deferral(root):
+    """The presence heartbeat waits for the listener to use the app.
+
+    `AndroidPresence.install` registered a `ProcessLifecycleOwner` observer that
+    set the state open the moment the process came on screen, so the first cold
+    start put a POST to the presence endpoint (`together.layalisten.dpdns.org`)
+    into the launch — with a prefs read for the install id on the main thread in
+    `onCreate` ahead of it — to feed the server's public "apps open right now"
+    count (`GET /api/stats/live`), which nothing in this app displays.
+
+    The count stays, for a listener who is actually using Laya: `install` now
+    only records the application, and `start` — which reads the install id and
+    registers the observer — runs on the first gesture on the window
+    (`MainActivity.onUserInteraction`) or the first track that plays
+    (`PlaybackService`). A cold start sends nothing.
+    """
+    p = os.path.join(root, "app/src/main/java/com/music/laya/data/presence/AndroidPresence.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    /** Call once from [Application.onCreate], on the main thread. */\n"
+        "    fun install(app: Application) {\n"
+        "        val presence = Presence(PresencePlatform.Android, installId(app))\n"
+        "        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {\n"
+        "            override fun onStart(owner: LifecycleOwner) = presence.setOpen(true)\n"
+        "            override fun onStop(owner: LifecycleOwner) = presence.setOpen(false)\n"
+        "        })\n"
+        "    }\n"), (
+        "    /** The application [install] was given. Nothing is opened until [start]. */\n"
+        "    private var app: Application? = null\n"
+        "    private var started = false\n"
+        "\n"
+        "    /**\n"
+        "     * Call once from [Application.onCreate], on the main thread. It records the\n"
+        "     * application and nothing else: the prefs read, the lifecycle observer and the\n"
+        "     * first POST wait for [start], so a cold start sends nothing.\n"
+        "     */\n"
+        "    fun install(app: Application) {\n"
+        "        this.app = app\n"
+        "    }\n"
+        "\n"
+        "    /**\n"
+        "     * Starts counting, on the first sign the listener is using the app: the first\n"
+        "     * gesture on the window (MainActivity.onUserInteraction) or the first track\n"
+        "     * that plays. Never at launch. Call it on the main thread: the observer is\n"
+        "     * registered there, and ProcessLifecycleOwner syncs a late observer to the\n"
+        "     * state the process is already in, so an app that is on screen announces\n"
+        "     * itself at once.\n"
+        "     */\n"
+        "    @Synchronized\n"
+        "    fun start() {\n"
+        "        if (started) return\n"
+        "        val application = app ?: return\n"
+        "        started = true\n"
+        "        val presence = Presence(PresencePlatform.Android, installId(application))\n"
+        "        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {\n"
+        "            override fun onStart(owner: LifecycleOwner) = presence.setOpen(true)\n"
+        "            override fun onStop(owner: LifecycleOwner) = presence.setOpen(false)\n"
+        "        })\n"
+        "    }\n"),
+        "AndroidPresence.install deferred")
+    write(p, s)
+    log("presence", "AndroidPresence.install only records the application: no prefs read and "
+                    "no observer at launch")
+
+    # ── the first gesture on the window ──
+    p = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "class MainActivity : AppCompatActivity() {\n"
+        "    override fun onCreate(savedInstanceState: Bundle?) {\n"), (
+        "class MainActivity : AppCompatActivity() {\n"
+        "    /**\n"
+        "     * The first gesture on the window is the first sign the listener is using the\n"
+        "     * app, so the public \"apps open right now\" count starts here rather than at\n"
+        "     * launch — see AndroidPresence.start.\n"
+        "     */\n"
+        "    override fun onUserInteraction() {\n"
+        "        super.onUserInteraction()\n"
+        "        com.music.laya.data.presence.AndroidPresence.start()\n"
+        "    }\n"
+        "\n"
+        "    override fun onCreate(savedInstanceState: Bundle?) {\n"),
+        "MainActivity onUserInteraction")
+    write(p, s)
+    log("presence", "the count starts on the first gesture on the window")
+
+    # ── and on the first track that plays, for a launch with no gesture ──
+    p = os.path.join(root, "app/src/main/java/com/music/laya/playback/PlaybackService.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        override fun onIsPlayingChanged(isPlaying: Boolean) {\n"
+        "            // The player this fired on, which is by definition the one the\n"), (
+        "        override fun onIsPlayingChanged(isPlaying: Boolean) {\n"
+        "            // A track that plays is the listener using the app: the presence count\n"
+        "            // starts here for a launch that began from a widget, the notification or\n"
+        "            // Android Auto, with no gesture on the window.\n"
+        "            if (isPlaying) com.music.laya.data.presence.AndroidPresence.start()\n"
+        "            // The player this fired on, which is by definition the one the\n"),
+        "PlaybackService onIsPlayingChanged")
+    write(p, s)
+    log("presence", "the count also starts on the first track that plays")
+
+
+# Every file the rules edit or a verify check reads. A check guarded by
+# `if os.path.exists(...)` passes without asserting anything when upstream moves
+# or renames the file it is about, so the files are named here once and the run
+# fails if one of them is gone. Files a rule deletes are not in the list.
+REQUIRED_FILES = (
+    "settings.gradle.kts",
+    "app/build.gradle.kts",
+    "app/src/main/AndroidManifest.xml",
+    "app/src/main/baseline-prof.txt",
+    "app/src/main/res/values/strings.xml",
+    "sharedUi/src/commonMain/composeResources/values/strings.xml",
+    "app/src/main/java/com/music/laya/LayaApplication.kt",
+    "app/src/main/java/com/music/laya/MainActivity.kt",
+    "app/src/main/java/com/music/laya/playback/PlaybackService.kt",
+    "app/src/main/java/com/music/laya/playback/AudioCache.kt",
+    "app/src/main/java/com/music/laya/playback/DynamicLruCacheEvictor.kt",
+    "app/src/main/java/com/music/laya/playback/YouTubeOriginals.kt",
+    "app/src/main/java/com/music/laya/playback/audio/bluetooth/BluetoothAudioTracker.kt",
+    "app/src/main/java/com/music/laya/data/AppUpdateChecker.kt",
+    "app/src/main/java/com/music/laya/data/canvas/CanvasCache.kt",
+    "app/src/main/java/com/music/laya/data/presence/AndroidPresence.kt",
+    "app/src/main/java/com/music/laya/data/sources/DeviceCodecs.kt",
+    "app/src/main/java/com/music/laya/data/webdav/WebDavUploadNotifications.kt",
+    "app/src/main/java/com/music/laya/download/Downloads.kt",
+    "app/src/main/java/com/music/laya/ui/AndroidAppUiHost.kt",
+    "app/src/main/java/com/music/laya/ui/AndroidSettingsHost.kt",
+    "app/src/main/java/com/music/laya/ui/MainViewModel.kt",
+    "app/src/main/java/com/music/laya/ui/navigation/AppNavigator.kt",
+    "app/src/main/java/com/music/laya/ui/player/AndroidPlayerHost.kt",
+    "app/src/main/java/com/music/laya/ui/player/MusicVideoPlayer.kt",
+    "app/src/main/java/com/music/laya/ui/components/ArtistSignatureState.kt",
+    "app/src/main/java/com/music/laya/ui/components/BrowseActionsSheet.kt",
+    "app/src/main/java/com/music/laya/ui/components/DacVolumeHud.kt",
+    "app/src/main/java/com/music/laya/ui/components/SongActionsSheet.kt",
+    "app/src/main/java/com/music/laya/ui/screens/LibraryPhoneParts.kt",
+    "app/src/main/java/com/music/laya/ui/screens/LocalFolder.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/YtMusicRepository.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/aifilter/AiSongs.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/bestpart/BestPart.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/bestpart/HeatmapStore.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/canvas/ArtistSignatures.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/innertube/InnerTubeXResolver.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/listentogether/ListenTogether.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/lyrics/LyricsPicks.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/presence/Presence.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/settings/AppSettings.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/data/settings/MusicVideoChoice.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/playback/ModelDownloads.kt",
+    "shared/src/commonMain/kotlin/com/music/laya/playback/karaoke/KaraokeStems.kt",
+    "sharedUi/src/commonMain/kotlin/com/music/laya/ui/components/Common.kt",
+    "sharedUi/src/commonMain/kotlin/com/music/laya/ui/components/LiquidGlass.kt",
+    "sharedUi/src/commonMain/kotlin/com/music/laya/ui/player/NowPlayingScreen.kt",
+    "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/DetailScreen.kt",
+    "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/HomeScreen.kt",
+    "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt",
+)
+
+
 def verify(root):
     ok, bad = [], []
 
     def check(name, cond, detail=""):
         (ok if cond else bad).append(name + (f" - {detail}" if detail and not cond else ""))
+
+    missing = [rel for rel in REQUIRED_FILES if not os.path.exists(os.path.join(root, rel))]
+    check("every file the rules edit is still where they expect it", not missing,
+          str(missing[:6]))
 
     g = read(os.path.join(root, "app/build.gradle.kts"))
     check("applicationId is com.broda.laya", f'applicationId = "{APP_ID}"' in g)
@@ -3909,6 +4095,8 @@ def verify(root):
     # the stripped features' entry points
     navr = read(os.path.join(root, "app/src/main/java/com/music/laya/ui/navigation/AppNavigator.kt"))
     check("no listen together route left", "ListenTogether" not in navr)
+    check("the navigator still lists its other routes", navr.count(": AppRoute") >= 9,
+          str(navr.count(": AppRoute")))
     ssheet = os.path.join(root,
                           "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
     if os.path.exists(ssheet):
@@ -4023,6 +4211,7 @@ def verify(root):
     check("the session player reports for no remote speaker",
           "cast.active" not in psvc and "castPlayback" not in psvc
           and "WearBridge" not in psvc and "CastController" not in psvc)
+    check("PlaybackService still has its session player", "private class SessionPlayer(" in psvc)
 
     # songs only: the music video is never resolved, drawn or offered
     mv = os.path.join(root, "app/src/main/java/com/music/laya/ui/player/MusicVideoPlayer.kt")
@@ -4376,6 +4565,42 @@ def verify(root):
         check("Spotify's Home rows wait for a refresh gesture at launch",
               "if (spotifyFeedSeen || !spotifyConnected) SpotifyHomeFeed.refresh(spotifyConnected)" in t)
 
+    # ── presence: the heartbeat waits for the listener to use the app ────
+    ap = os.path.join(root, "app/src/main/java/com/music/laya/data/presence/AndroidPresence.kt")
+    if os.path.exists(ap):
+        t = read(ap)
+        i = t.find("fun install(")
+        install_body = t[i:match_brace(t, t.index("{", i)) + 1] if i >= 0 else ""
+        check("presence install only records the application",
+              install_body.rstrip().endswith("this.app = app\n    }")
+              and "ProcessLifecycleOwner" not in install_body
+              and "installId(" not in install_body, install_body)
+        check("presence starts on first use, once, and still counts while open",
+              "    @Synchronized\n    fun start() {\n        if (started) return\n" in t
+              and "ProcessLifecycleOwner.get().lifecycle.addObserver" in t
+              and "override fun onStart(owner: LifecycleOwner) = presence.setOpen(true)" in t
+              and "override fun onStop(owner: LifecycleOwner) = presence.setOpen(false)" in t)
+    if os.path.exists(la_app):
+        t = read(la_app)
+        check("launch installs presence but never starts it",
+              "com.music.laya.data.presence.AndroidPresence.install(this)" in t
+              and "AndroidPresence.start(" not in t)
+    if os.path.exists(ma):
+        t = read(ma)
+        check("the first gesture on the window starts presence",
+              "    override fun onUserInteraction() {\n        super.onUserInteraction()\n"
+              "        com.music.laya.data.presence.AndroidPresence.start()\n    }\n" in t)
+    if os.path.exists(pb):
+        t = read(pb)
+        check("the first track that plays starts presence",
+              "            if (isPlaying) com.music.laya.data.presence.AndroidPresence.start()\n"
+              in t)
+    pr = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/presence/Presence.kt")
+    if os.path.exists(pr):
+        t = read(pr)
+        check("the presence heartbeat itself is unchanged",
+              "fun setOpen(isOpen: Boolean) {" in t and "open.collectLatest { isOpen ->" in t)
+
     # ── the cache limit floor, and the evictor that enforces it ──────────
     st = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/AppSettings.kt")
     if os.path.exists(st):
@@ -4437,7 +4662,8 @@ def strip(root):
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
                strip_cold_start_alloc, strip_launch_paging, strip_liked_music_walk,
                strip_launch_lyrics, strip_laya_only_launch,
-               strip_downloads, strip_launch_reads, strip_launch_deferrals, strip_launch_refresh,
+               strip_downloads, strip_launch_reads, strip_presence_deferral, strip_launch_deferrals,
+               strip_launch_refresh,
                strip_cache_floor,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
@@ -4461,7 +4687,13 @@ def main():
 
     if a.cmd in ("all", "strip"):
         print("stripping ...")
-        strip(root)
+        # A RuleError is the pipeline saying upstream moved: the strip stops here
+        # rather than shipping a build whose patches quietly did not apply.
+        try:
+            strip(root)
+        except RuleError as e:
+            print(f"\n  STRIP FAILED: {e}", file=sys.stderr)
+            sys.exit(2)
         write_report(root, sha, started)
 
     if a.cmd in ("all", "verify"):
