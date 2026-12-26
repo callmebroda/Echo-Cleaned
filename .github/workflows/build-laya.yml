@@ -39,6 +39,11 @@ jobs:
       - id: c
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # This job checks nothing out, so `gh` has no git remote to infer the
+          # repository from: without GH_REPO every `gh release view` here fails
+          # with "not a git repository", the `if` below reads that as "not built
+          # yet", and a scheduled run rebuilds a release that is already up.
+          GH_REPO: ${{ github.repository }}
         run: |
           set -e
           if [ "${{ github.event_name }}" = "push" ]; then
@@ -62,7 +67,12 @@ jobs:
           if [ -z "$TAG" ]; then echo "no upstream release found"; exit 1; fi
           VER="${TAG#v}"
           REL="laya-v$VER"
-          if gh release view "$REL" > /dev/null 2>&1 && [ "${{ inputs.rebuild }}" != "true" ]; then
+          # Asked of the API rather than of `gh release view`: a lookup that
+          # errors has to fail the job, not read as "not built yet" and put a
+          # duplicate build on the release.
+          BUILT=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq '[.[].tag_name] | index("'"$REL"'") // -1')
+          if [ "$BUILT" != "-1" ] && [ "${{ inputs.rebuild }}" != "true" ]; then
             echo "upstream $TAG already built as $REL"
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
