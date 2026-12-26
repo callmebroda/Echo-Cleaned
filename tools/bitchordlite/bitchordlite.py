@@ -1356,7 +1356,7 @@ jobs:
           set -e
           TAG="${{ needs.check.outputs.tag }}"
           APK=$(find "$UPSTREAM_DIR/app/build/outputs/apk" -name "*.apk" | head -1)
-          OUT="bitchord-cleaned-${TAG}-arm64.apk"
+          OUT="bitchord-cleaned-${TAG}-arm64-extension.apk"
           cp "$APK" "$OUT"
           gh release view "$TAG" > /dev/null 2>&1 || \\
             gh release create "$TAG" --title "BitChord Cleaned ${TAG}" \\
