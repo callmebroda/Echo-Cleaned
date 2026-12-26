@@ -31,10 +31,6 @@ python3 bitchordlite.py verify --dest ./x
 | `canvas` | the animated cover is forced off and its cache is never opened |
 | `ui` | Listen Together's route, page, sheets, settings row, player callback and top-bar actions removed; the party server editor goes with them; the Best Part switch and its two strings removed |
 | `bestpart` | Best Part is off for good and fetches nothing |
-| `nightly` | the build-time nightly source baked in, wired as Laya wires its own: `NIGHTLY_URL` / `NIGHTLY_TOKEN` / `NIGHTLY_UA` are BuildConfig fields read from the build environment (the workflow passes the three repo secrets as env, as `build-laya.yml` does), `SourceRegistry` seeds it as an `ADDON` row keyed by YouTube video id, and `AddonClient` sends its key and streams by `?id=` |
-| `sources` | the playback walk: the user's addons (rank 0, draggable), then the nightly, then JioSaavn (rank 2), then YouTube (rank 3) — `SourceRegistry.active()` sorts stably on `SourceKind.rank` |
-| `realtime` | the order is a preference, not a gate, as in Laya: `SourceResolver.resolve` starts the pinned source at once and hands the lossless search ranked above it to a `CompletableDeferred` (`late`), `bestAcross` hands its still-running searches to the same deferred, and `PlaybackService` gives it to `QualityUpgrade.settledForLess(inFlight = …)` so a better copy found later is swapped in mid-track with no restart |
-| `jiosaavn` | a JioSaavn row's duration is formatted without the device locale, as Laya's is, so the matcher can read it; the search and details requests are pinned to Laya's |
 | `ci` | `build-bitchord.yml`, triggered by `bitchord-v*` tags or manually |
 | `recognition`, `aifilter` | nothing to remove — BitChord ships neither a music recognizer nor the AI blocklist |
 

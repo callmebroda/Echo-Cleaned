@@ -122,13 +122,6 @@ jobs:
             -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -validity 10000
 
       - name: Build
-        env:
-          # the build-time nightly source, from repo secrets only — the same three
-          # build-laya.yml hands Laya's Gradle, read by the NIGHTLY_* BuildConfig
-          # fields in app/build.gradle.kts. Nothing of them is in the repository.
-          NIGHTLY_URL: ${{ secrets.NIGHTLY_URL }}
-          NIGHTLY_TOKEN: ${{ secrets.NIGHTLY_TOKEN }}
-          NIGHTLY_UA: ${{ secrets.NIGHTLY_UA }}
         run: |
           cd "$UPSTREAM_DIR"
           chmod +x gradlew
@@ -159,17 +152,13 @@ jobs:
 
           # Builds coexist. The first build of a tag keeps the plain name; a later
           # build of the same tag is numbered and the earlier APK stays up.
-          #
-          # This is the extension variant — the nightly source baked in, JioSaavn
-          # parity and Laya's source chain — so its file name says so and its own
-          # count numbers it: -extension.apk, then -extension-b2, -b3, and so on.
           N=$(gh release view "$TAG" --json assets \
-                --jq '[.assets[].name | select(contains("-extension"))] | length' 2>/dev/null || echo 0)
+                --jq '[.assets[].name | select(startswith("bitchord-cleaned-"))] | length' 2>/dev/null || echo 0)
           N=$((N + 1))
           if [ "$N" = "1" ]; then
-            OUT="bitchord-cleaned-${TAG}-arm64-extension.apk"
+            OUT="bitchord-cleaned-${TAG}-arm64.apk"
           else
-            OUT="bitchord-cleaned-${TAG}-arm64-extension-b${N}.apk"
+            OUT="bitchord-cleaned-${TAG}-arm64-b${N}.apk"
           fi
           cp "$APK" "$OUT"
 
