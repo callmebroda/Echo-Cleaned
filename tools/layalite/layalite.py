@@ -2368,6 +2368,18 @@ def strip_launch_refresh(root):
     p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
     s = read(p)
     s = _swap_text(s, (
+        "    init {\n"
+        "        // The lyrics the player settled on, handed to the lock screen so both show the same.\n"), (
+        "    /** Whether a returning listener's Home waits for a user action to load. */\n"
+        "    private var homeDeferredForProfile = false\n"
+        "\n"
+        "    /** Whether the launch's first Home composition has been seen. */\n"
+        "    private var homeShownOnce = false\n"
+        "\n"
+        "    init {\n"
+        "        // The lyrics the player settled on, handed to the lock screen so both show the same.\n"),
+        "MainViewModel home flags before init")
+    s = _swap_text(s, (
         "        startSearchPipeline()\n"
         "        startSuggestPipeline()\n"
         "        startTypeaheadMediaPipeline()\n"
@@ -2396,12 +2408,6 @@ def strip_launch_refresh(root):
         "        // A first load already in flight will pick the new play up by itself.\n"
         "        if (_home.value is UiState.Success) refresh(Feed.HOME)\n"
         "    }\n"), (
-        "    /** Whether a returning listener's Home waits for a user action to load. */\n"
-        "    private var homeDeferredForProfile = false\n"
-        "\n"
-        "    /** Whether the launch's first Home composition has been seen. */\n"
-        "    private var homeShownOnce = false\n"
-        "\n"
         "    /** Call when the home tab becomes visible. */\n"
         "    fun onHomeShown() {\n"
         "        val launchComposition = !homeShownOnce\n"
@@ -4060,7 +4066,8 @@ def verify(root):
         t = read(mvm)
         check("a returning listener's Home waits for a user action",
               "if (_signedIn.value) {\n            homeDeferredForProfile = true\n        } else {\n            loadHome()\n        }" in t
-              and "private var homeDeferredForProfile = false" in t)
+              and "private var homeDeferredForProfile = false" in t
+              and t.index("private var homeDeferredForProfile = false") < t.index("    init {"))
         check("the launch composition does not refresh Home",
               "val launchComposition = !homeShownOnce" in t
               and "if (homeShownOnce) homeStale = true" in t)
