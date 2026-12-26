@@ -1516,10 +1516,11 @@ def strip_launch_paging(root):
     every shelf ends up complete. Pull-to-refresh and every other caller still
     page fully, because `pages` defaults to `MAX_PAGES`.
 
-    `syncLikedMusic`'s continuation walk is left alone: it seeds like-state, and
-    the heart on a track past the first page depends on it. It is unbounded by
-    design (no `MAX_PAGES`), so it is the one piece of launch paging this rule
-    does not cap — the first page's token still starts it at launch.
+    `syncLikedMusic`'s continuation walk is left alone by *this* rule: it seeds
+    like-state, and the heart on a track past the first page depends on it. It
+    is unbounded by design (no `MAX_PAGES`), so it is the one piece of launch
+    paging this rule does not cap — the first page's token still starts it at
+    launch. `strip_liked_music_walk`, which runs after this one, cuts it.
 
     The prefetch/read-ahead, the lossless and source probe, and the addon
     sources are deliberately untouched.
@@ -1661,6 +1662,96 @@ def strip_launch_paging(root):
     write(p, s)
     log("alloc", "the signed-in library reads one page of each feed at launch; the rest of "
                  "each feed waits for the Library tab, the way Explore does")
+
+
+def strip_liked_music_walk(root):
+    """Liked Music's continuation walk does not run: nothing follows the first page's token.
+
+    `YtMusicRepository.library()` reads the first page of Liked Music (the `LM`
+    auto-playlist, `VLLM`) for the Library tab and hands its continuation token
+    back as `LibraryPage.likedContinuation`. `MainViewModel.fetchLibrary` then
+    passed that token to `syncLikedMusic`, which followed the chain page by page
+    to exhaustion, seeding every page's video ids into `LikeState` so the heart
+    read right on a liked track past page 1. `strip_launch_paging` deliberately
+    left that walk alone: it is unbounded (no `MAX_PAGES`), so it is the one
+    launch load no page cap could touch.
+
+    The listener who uses this phone has no like control in the app at all, so
+    the heart it was seeding is not a state anything draws, and the walk is
+    simply dropped:
+
+      * `YtMusicRepository.syncLikedMusic` keeps its signature (the iOS app and
+        the unit test call it) and returns at once;
+      * `MainViewModel.fetchLibrary` no longer starts it from the token, and the
+        ViewModel's `syncLikedMusic` helper, its `likedSyncJob` and the two
+        `likedSyncJob?.cancel()` lines that only cancelled that job are gone;
+      * the unit test that asserts the walk pages to exhaustion goes with it.
+
+    What stays, because it does not depend on the walk: the first page of Liked
+    Music in the library page, `LikeState.seedLiked` of that first page's ids
+    (so a track on page 1 still reads as liked), and the library widget's liked
+    row, which reads `LibraryPage.likedSongs` — the first page — not the walk.
+    The browse, the page cap, the tab's deep load, the like/unlike paths, the
+    Android Auto liked browse and every other rule are untouched.
+    """
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/"
+                           "YtMusicRepository.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    ) {\n"
+        "        if (firstToken == null) return\n"
+        "        val seen = HashSet<String>()\n"
+        "        var next: String? = firstToken\n"
+        "        while (next != null && seen.add(next)) {\n"
+        "            val page = loadNext(next) ?: return\n"
+        "            LikeState.seedLiked(page.songs.mapTo(HashSet()) { it.videoId })\n"
+        "            next = page.continuation\n"
+        "        }\n"
+        "    }"), (
+        "    ) {\n"
+        "        // Laya Cleaned: the Liked Music continuation walk does not run. It was\n"
+        "        // the one unbounded launch load — the first page's token started a\n"
+        "        // chain of whole browse responses, read and parsed to exhaustion to\n"
+        "        // seed like-state for a library with no like control on this phone.\n"
+        "        return\n"
+        "    }"),
+        "YtMusicRepository.syncLikedMusic no-op")
+    write(p, s)
+    log("alloc", "Liked Music's continuation walk is a no-op: the library's first page "
+                 "no longer starts a page-by-page sync to exhaustion at launch")
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    s = read(p)
+    # The launch call: the token is not followed any more.
+    s = _swap_text(s, (
+        "                // Liked Music is published with just its first page on the tab;\n"
+        "                // the rest of the collection is synced into LikeState here, in\n"
+        "                // this ViewModel's scope, so it is cancelled with the screen and\n"
+        "                // a liked track past the first page still reads as liked.\n"
+        "                page.likedContinuation?.let { token -> syncLikedMusic(identity, token) }\n"), (
+        "                // Liked Music is published with its first page only. The\n"
+        "                // continuation walk that followed it to exhaustion at launch is\n"
+        "                // not started: nothing here reads the token.\n"),
+        "MainViewModel.fetchLibrary liked token")
+    # The helper that launched the walk, its job, and the two cancels that only
+    # ever cancelled that job.
+    s = _drop_decl(s, "    private fun syncLikedMusic(identity: String?, token: String) {",
+                  "MainViewModel.syncLikedMusic helper")
+    s = _swap_text(s, (
+        "\n    /** In-flight liked-library continuation sync — see [syncLikedMusic]. */\n"
+        "    private var likedSyncJob: Job? = null\n"), "",
+        "MainViewModel.likedSyncJob field")
+    if s.count("        likedSyncJob?.cancel()\n") != 2:
+        raise RuleError("MainViewModel.likedSyncJob cancels: expected 2")
+    s = s.replace("        likedSyncJob?.cancel()\n", "")
+    write(p, s)
+    log("alloc", "the ViewModel no longer starts the Liked Music walk from the library's "
+                 "token: the helper, its job and its cancels are gone")
+
+    # The unit test asserts the loop pages to exhaustion; the loop is gone.
+    rel = "app/src/test/java/com/music/laya/LikedMusicSyncTest.kt"
+    if delete_path(root, rel):
+        log("alloc", "the Liked Music sync unit test goes with the walk it tested")
 
 
 def strip_launch_lyrics(root):
@@ -3077,6 +3168,29 @@ def verify(root):
               and "private var libraryDeep = false" in t
               and "private var libraryOnScreen = false" in t)
 
+    # the liked music walk: nothing follows Liked Music's continuation at launch
+    if os.path.exists(yr):
+        t = read(yr)
+        check("the Liked Music continuation walk does not run",
+              "while (next != null && seen.add(next))" not in t
+              and "LikeState.seedLiked(page.songs.mapTo(HashSet()) { it.videoId })" not in t
+              and "suspend fun syncLikedMusic(" in t
+              and "Laya Cleaned: the Liked Music continuation walk does not run." in t)
+        check("the library still reads its first page of Liked Music",
+              "val liked = async { browseSongs(LIKED_MUSIC).getOrNull() }" in t
+              and "likedSongs = likedSongs" in t
+              and "LikeState.seedLiked(likedIds)" in t)
+    if os.path.exists(mvm):
+        t = read(mvm)
+        check("the library load does not start the Liked Music walk",
+              "syncLikedMusic(identity, token)" not in t
+              and "page.likedContinuation?.let" not in t
+              and "private fun syncLikedMusic(" not in t
+              and "likedSyncJob" not in t)
+    check("no test expects the Liked Music walk to page to exhaustion",
+          not os.path.exists(os.path.join(
+              root, "app/src/test/java/com/music/laya/LikedMusicSyncTest.kt")))
+
     # the lyrics: nothing is looked up until a track is playing or the player sheet is open
     ma = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
     if os.path.exists(ma):
@@ -3117,7 +3231,8 @@ def strip(root):
                neutralise_launch_work, strip_music_recognition, strip_cast_and_wear,
                strip_ui_entry_points,
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
-               strip_cold_start_alloc, strip_launch_paging, strip_launch_lyrics,
+               strip_cold_start_alloc, strip_launch_paging, strip_liked_music_walk,
+               strip_launch_lyrics,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
