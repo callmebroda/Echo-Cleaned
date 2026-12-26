@@ -18,6 +18,7 @@ python3 layalite.py verify --dest ./x
 |---|---|
 | `modules` | `:tv`, `:wearos`, `:desktopApp`, `:desktopUi` dropped from the build — phone APK only |
 | `gradle` | single variant, `arm64-v8a` only, `applicationId` set, release signed with the debug key |
+| `profile` | the shipped baseline profile covers the launch, not just the app's own package: `app/src/main/baseline-prof.txt` is rewritten from upstream's 12 lines to wildcard rules over the app's packages and the cold-start library code (Compose, Media3, lifecycle, coroutines, serialization, Ktor/OkHttp/okio, the Kotlin stdlib, Coil), so ART AOT-compiles a cold start instead of JIT-compiling it — 8.91 s of the 20 s build-9 trace was the Jit thread pool. Wildcards rather than a recorded profile, so it holds for any phone; cold packages (BouncyCastle, Rhino, QuickJS, NewPipe, protobuf, SMBJ, jsoup) are left out |
 | `abi` | non-arm64 `jniLibs` deleted |
 | `res` | non-English `values-*` removed, in `res` and in the Compose resources; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
 | `recognition` | music recognition removed: Shazam package, screen, tile, launcher shortcut, routes, manifest components |
