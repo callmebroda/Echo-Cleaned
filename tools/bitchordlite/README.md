@@ -26,11 +26,14 @@ python3 bitchordlite.py verify --dest ./x
 | `res` | non-English `values-*` removed, in `res` and in the Compose resources; low-density buckets removed; `localeFilters` set to `en` |
 | `gms` | Google Play Services removed: the Cast framework, the watch Data Layer, the Drive sign-in client and the ADB client the phone used to install the watch app all leave the dependency list; Cast, the watch bridge and Drive sign-in become inert stand-ins that answer "no receiver, no watch, no grant"; the Cast options provider and the watch command service leave the manifest; the Cast dialog, the Wear OS page and the watch installer are deleted, and so are their settings rows, routes and callbacks |
 | `onnx` | the ONNX Runtime AAR and its dependency are dropped and the three files that called it are made inert: `BeatTracker`, `VocalTracker`, `StemSeparator` |
-| `launch` | no canvas cache, no model downloads and no karaoke stem wipe at launch, and the main thread no longer joins the startup thread |
+| `launch` | no canvas cache, no model downloads and no karaoke stem wipe at launch, the main thread no longer joins the startup thread; no BotGuard WebView prewarm; `BluetoothAudioTracker.start` does nothing without the Bluetooth permission; Home's tail (listening history and both supplement browses) waits for the core feed and is staggered; the signed-in library reads one page of each feed at launch and the rest when its tab is shown; Liked Music's continuation walk is cut; lyrics wait for playback or the now-playing sheet; Explore stays on its tab; `Downloads.init` decodes on the startup-records thread |
 | `video` | songs only: the music video is never wanted, the player host reports no video support and no video version is looked up |
 | `canvas` | the animated cover is forced off and its cache is never opened |
 | `ui` | Listen Together's route, page, sheets, settings row, player callback and top-bar actions removed; the party server editor goes with them; the Best Part switch and its two strings removed |
 | `bestpart` | Best Part is off for good and fetches nothing |
+| `nightly` | the build-time nightly source baked in, wired as Laya wires its own: `NIGHTLY_URL` / `NIGHTLY_TOKEN` / `NIGHTLY_UA` are BuildConfig fields read from the build environment (the workflow passes the three repo secrets as env, as `build-laya.yml` does), `SourceRegistry` seeds it as an `ADDON` row keyed by YouTube video id, and `AddonClient` sends its key and streams by `?id=` |
+| `sources` | the playback walk: the user's addons (rank 0, draggable), then the nightly, then JioSaavn (rank 2), then YouTube (rank 3) — `SourceRegistry.active()` sorts stably on `SourceKind.rank` |
+| `jiosaavn` | a JioSaavn row's duration is formatted without the device locale, as Laya's is, so the matcher can read it; the search and details requests are pinned to Laya's |
 | `ci` | `build-bitchord.yml`, triggered by `bitchord-v*` tags or manually |
 | `recognition`, `aifilter` | nothing to remove — BitChord ships neither a music recognizer nor the AI blocklist |
 

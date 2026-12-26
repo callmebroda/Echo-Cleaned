@@ -122,6 +122,13 @@ jobs:
             -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -validity 10000
 
       - name: Build
+        env:
+          # the build-time nightly source, from repo secrets only — the same three
+          # build-laya.yml hands Laya's Gradle, read by the NIGHTLY_* BuildConfig
+          # fields in app/build.gradle.kts. Nothing of them is in the repository.
+          NIGHTLY_URL: ${{ secrets.NIGHTLY_URL }}
+          NIGHTLY_TOKEN: ${{ secrets.NIGHTLY_TOKEN }}
+          NIGHTLY_UA: ${{ secrets.NIGHTLY_UA }}
         run: |
           cd "$UPSTREAM_DIR"
           chmod +x gradlew
