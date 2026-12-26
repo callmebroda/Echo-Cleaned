@@ -22,9 +22,10 @@ APP_ID = "com.broda.laya"
 
 # The narrow baseline profile, rule for rule: the app's own package and nothing
 # else. See strip_baseline_profile below for why the two other rules upstream
-# ships are not here, and for what builds 10 and 11 did instead.
+# ships are not here, for what builds 10 and 11 did instead, and for why build
+# 17 drops the S (startup) flag build 16 carried: hot only, HL.
 NARROW_BASELINE_RULES = [
-    "HSPLcom/music/laya/**->**(**)**",
+    "HLcom/music/laya/**->**(**)**",
 ]
 
 # Upstream's app/src/main/baseline-prof.txt, rule for rule. Kept as the thing
@@ -244,10 +245,23 @@ def strip_baseline_profile(root):
     A baseline profile rule is `[flags][class descriptor]->[method signature]`,
     where the signature carries its return type: `->name(params)return`. The
     class descriptor starts with `L`, so a method rule's flags run straight into
-    it — `HSPLcom/music/laya/**->**(**)**` is `H`, `S`, `P` flags, then the
-    descriptor `Lcom/music/laya/**;` with its method wildcard `**(**)**`.
-    Upstream's own rule is that same line, and it does match: the profile in the
+    it — `HLcom/music/laya/**->**(**)**` is the `H` flag, then the descriptor
+    `Lcom/music/laya/**;` with its method wildcard `**(**)**`. Upstream's own
+    rule is that same line with `S` and `P` on it
+    (`HSPLcom/music/laya/**->**(**)**`), and it does match: the profile in the
     build-15 APK carries 13,031 hot methods from `com/music/laya`.
+
+    Build 17 is the last profile experiment, and what it changes is the flags,
+    not the classes. Build 16 wrote `HSPLcom/music/laya/**->**(**)**` — hot,
+    startup and post-startup over the app's own package — and a trace of it
+    showed no gain over build 15: total app CPU 23.91 s against 19.02 s, Jit
+    thread pool 10.60 s against 10.43 s, main thread 6.80 s against 5.74 s. The
+    decode of that APK also showed where the cost is: the `S` flag is what makes
+    AGP derive the startup-class set (the class rule barely mattered), and every
+    class in that set is preloaded before the first frame. So build 17 drops
+    `S`: `H` only, the app's own package's hot methods and no startup-class
+    preload. If it does not measure better than build 15, the profile stays at
+    whichever of the two the user prefers.
 
     What this rule does NOT do is repeat build 11. Build 10 rewrote the file
     into wildcard rules over two dozen packages — Compose, Media3, coroutines,
@@ -288,7 +302,9 @@ def strip_baseline_profile(root):
 # One wildcard rule over com/music/laya. A rule is
 # `[flags]Lclass;->name(params)return`, and the trailing `**` is the return
 # type, so this matches every method of every class in the app's package. The
-# flags are H (hot), S (startup) and P (post-startup).
+# flag is H (hot) alone: build 17 drops the S (startup) and P (post-startup)
+# flags build 16 carried, because S is what makes AGP derive a startup-class
+# set to preload before the first frame.
 #
 # Only the app's package: Compose, Media3, coroutines, OkHttp/Ktor, Coil and
 # the Kotlin stdlib ship their own profiles and AGP merges them in, so a
@@ -302,7 +318,8 @@ def strip_baseline_profile(root):
 """
     write(p, head + "\n".join(NARROW_BASELINE_RULES) + "\n")
     log("profile", "the baseline profile is the app's own package only: one rule, "
-                   "no library wildcards, no Kizzy, no startup class rule")
+                   "hot only (HL: no S, no startup-class preload), no library "
+                   "wildcards, no Kizzy, no startup class rule")
 
 
 def strip_liquid_glass(root):
@@ -4019,7 +4036,9 @@ def verify(root):
     # a method — measured worse than build 9 on the same trace (30.49 s of app
     # CPU against 26.90 s). Build 16 writes a narrow profile instead: one
     # wildcard rule over com/music/laya, in the correct syntax, and nothing
-    # from a library. These checks hold it there.
+    # from a library. Build 17 keeps that rule and drops its S flag: hot only,
+    # HL, so AGP derives no startup-class set to preload. These checks hold it
+    # there.
     bp = os.path.join(root, "app/src/main/baseline-prof.txt")
     check("the baseline profile exists", os.path.exists(bp))
     if os.path.exists(bp):
@@ -4033,16 +4052,25 @@ def verify(root):
         well_formed = re.compile(r"^[HSP]+L[a-z0-9_]+(/[a-z0-9_]+)*/\*\*->\*\*\(\*\*\)\*\*$")
         check("every baseline profile rule carries its return-type wildcard",
               bool(rules) and all(well_formed.match(r) for r in rules), str(rules))
-        check("every baseline profile wildcard rule targets the app's own package",
-              bool(rules) and all(r.startswith("HSPLcom/music/laya/") for r in rules),
+        # Build 17's rule carries H alone: no S (startup) flag, so no
+        # startup-class set, and no P. The prefix check is the flag assertion.
+        check("every baseline profile wildcard rule targets the app's own package, "
+              "hot only (HL, no S flag)",
+              bool(rules) and all(r.startswith("HLcom/music/laya/") for r in rules),
               str(rules))
         check("the baseline profile names no library package",
               not [r for r in rules
                    if re.search(r"androidx/|com/google/|okhttp3/|okio/|io/ktor/|"
                                 r"kotlin/|kotlinx/|coil3/|com/my/kizzy/|"
                                 r"com/metrolist/|dev/chrisbanes/", r)], str(rules))
+        # Compared on the class target, not the literal line: HL and HSPL name
+        # the same package, and what this asserts is that the shipped file names
+        # no target upstream's file does not, and carries fewer rules.
+        def _bp_target(r):
+            m = re.match(r"^[HSP]*L", r)
+            return r[m.end() - 1:] if m else r
         check("the baseline profile is narrower than upstream's",
-              set(rules) <= set(UPSTREAM_BASELINE_RULES)
+              set(map(_bp_target, rules)) <= set(map(_bp_target, UPSTREAM_BASELINE_RULES))
               and len(rules) < len(UPSTREAM_BASELINE_RULES), str(rules))
         check("the baseline profile has no startup class rule",
               not [r for r in rules if "->" not in r], str(rules))

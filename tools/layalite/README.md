@@ -54,7 +54,16 @@ upstream release arrives, the workflow's `check` job picks it up and the first
 thing that moved fails loudly.
 
 The baseline profile is narrow: `app/src/main/baseline-prof.txt` holds one rule,
-`HSPLcom/music/laya/**->**(**)**`, the app's own package and nothing else.
+`HLcom/music/laya/**->**(**)**`, the app's own package and nothing else, hot
+only. Build 16 wrote that rule with the `S` (startup) and `P` (post-startup)
+flags on it (`HSPL`), and a trace of build 16 showed no gain over build 15
+(total app CPU 23.91 s against 19.02 s, Jit thread pool 10.60 s against
+10.43 s, main thread 6.80 s against 5.74 s). The decode of build 16 also showed
+that the `S` flag is what makes AGP derive the startup-class set (the class rule
+barely mattered), and that set is preloaded before the first frame. So build 17
+— the last profile experiment — drops `S`: `H` only, no startup-class preload.
+If it does not measure better than build 15, the profile stays at whichever of
+the two the user prefers.
 Builds 10 and 11 rewrote the file into wildcard rules over two dozen packages
 (Compose, Media3, coroutines, Ktor/OkHttp, the Kotlin stdlib, Coil ...), and
 build 11 — the first build whose rules matched a method — measured worse than
