@@ -1795,6 +1795,89 @@ def strip_launch_lyrics(root):
                  "racing every provider at launch for the restored track")
 
 
+def strip_laya_only_launch(root):
+    """The two things Laya's `onCreate` does at launch that BitChord's does not.
+
+    Laya is forked from BitChord, so `LayaApplication.onCreate` and
+    `BitChordApplication.onCreate` are the same sequence line for line. Read side
+    by side, the inits they share are the whole list — `SearchHistory`,
+    `LastPlayed`, `BoundedContextPersistence`, `OriginalVersion`, `AudioCache`,
+    `LosslessOutput`, `ListenTogether`, `initLastfm`, `AndroidPresence`, and the
+    two the brief counted as Laya-only:
+
+    * `ListeningStats.init` and `ArtistFacts.init` are in BitChord too —
+      `BitChordApplication` calls both directly with a Context, and Laya's
+      `initListening(this)` / `initArtistFacts(this)` are the same two calls
+      behind a wrapper in `LastFmTags.kt` (they only add the file path, and
+      `initArtistFacts` the Last.fm tag fetcher). Both set a path and launch
+      their read on `Dispatchers.IO` — `ListeningStats.init` on
+      `CoroutineScope(SupervisorJob() + ioDispatcher)`, `ArtistFacts.init` the
+      same — so neither blocks the main thread, and neither is a difference in
+      what the launch costs. They stay exactly where they are: taking the
+      listening record's open off the launch path would drop every listen until
+      the Replay page was opened, and taking the artist facts' off it would stop
+      facts accumulating while music plays.
+
+    Two lines in Laya's `onCreate` are genuinely its own, and both are disk work
+    on the main thread before the first frame:
+
+    * **`YouTubeOriginals.init(this)`** has no counterpart in BitChord at all.
+      It opens a SharedPreferences file and calls `prefs.all`, which blocks the
+      calling thread until the file has been read and parsed and then copies
+      every entry, and it copies up to MAX_REMEMBERED (2000) of them into a
+      ConcurrentHashMap. Every cold start, on the main thread, for a memory only
+      the source-fallback path reads. It moves to the `startup-records` thread
+      beside the download record and is joined with it before `onCreate`
+      returns, so `of()` can never see it half loaded.
+
+    * **`File(filesDir, "models").deleteRecursively()`** is Laya's too: a
+      recursive disk delete on the main thread at every launch. This build
+      downloads no models and nothing reads that folder, so it goes on the
+      unjoined `startup-init` thread with the other file cleanup, where a large
+      delete cannot hold the first frame.
+    """
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+
+    # The remembered YouTube upload per source row: a prefs open and a map fill
+    # on the main thread. Off it, beside the download record, joined with it.
+    s = _drop_text(s, "        com.music.laya.playback.YouTubeOriginals.init(this)\n",
+                   "LayaApplication YouTubeOriginals.init call")
+    s = _swap_text(s, (
+        "        val downloadsInit = thread(name = \"startup-records\") {\n"
+        "            Downloads.init(this)\n"
+        "        }\n"), (
+        "        val downloadsInit = thread(name = \"startup-records\") {\n"
+        "            Downloads.init(this)\n"
+        "            // The YouTube upload each source row was matched to. Its prefs file is\n"
+        "            // read and parsed on the calling thread and `prefs.all` copies every\n"
+        "            // entry, so it opens here with the download record — off the main\n"
+        "            // thread, and joined with it below before anything can read it.\n"
+        "            com.music.laya.playback.YouTubeOriginals.init(this)\n"
+        "        }\n"),
+        "LayaApplication YouTubeOriginals.init on the startup-records thread")
+    write(p, s)
+    log("launch", "the remembered YouTube originals open on the startup-records thread "
+                  "with the download record, not on the main thread")
+
+    # The models folder: a recursive delete on the main thread before the frame.
+    s = read(p)
+    s = _swap_text(s, (
+        "        // Where builds that downloaded karaoke's model into its own folder kept it goes.\n"
+        "        java.io.File(filesDir, \"models\").deleteRecursively()\n"), "",
+        "LayaApplication models wipe call")
+    s = _swap_text(s, (
+        "        val backgroundInit = thread(name = \"startup-init\") {\n"), (
+        "        val backgroundInit = thread(name = \"startup-init\") {\n"
+        "            // Where builds that downloaded karaoke's model into its own folder kept\n"
+        "            // it goes. Nothing reads it any more, and a recursive delete of it is\n"
+        "            // disk work the first frame has no use for.\n"
+        "            java.io.File(filesDir, \"models\").deleteRecursively()\n"),
+        "LayaApplication models wipe on the startup-init thread")
+    write(p, s)
+    log("launch", "the models folder wipe runs on the startup-init thread, not the main one")
+
+
 def strip_cast_and_wear(root):
     """Remove Google Play Services: the Cast sender and the watch app bridge.
 
@@ -3202,6 +3285,39 @@ def verify(root):
         check("the lyrics lookup is still there once it runs",
               "viewModel.loadLyrics(" in t)
 
+    # the last Laya-only launch inits: the YouTube originals memory and the models wipe
+    if os.path.exists(la_app):
+        t = read(la_app)
+        rec = t.split('thread(name = "startup-records")')[1].split("downloadsInit.join()")[0] \
+            if 'thread(name = "startup-records")' in t else ""
+        ini = t.split('thread(name = "startup-init")')[1].split("val downloadsInit")[0] \
+            if 'thread(name = "startup-init")' in t else ""
+        check("the remembered YouTube uploads open off the main thread",
+              "\n        com.music.laya.playback.YouTubeOriginals.init(this)\n" not in t
+              and "YouTubeOriginals.init(this)" in rec
+              and "downloadsInit.join()" in t)
+        check("the models folder is wiped off the main thread",
+              "\n        java.io.File(filesDir, \"models\").deleteRecursively()\n" not in t
+              and 'java.io.File(filesDir, "models").deleteRecursively()' in ini)
+        check("the listening record and artist facts still open at launch",
+              "        initListening(this)\n" in t
+              and "        initArtistFacts(this)\n" in t)
+    ls = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/stats/"
+                            "ListeningStats.kt")
+    if os.path.exists(ls):
+        t = read(ls)
+        check("the listening record is read off the main thread",
+              "private val writer = CoroutineScope(SupervisorJob() + ioDispatcher)" in t
+              and "writer.launch { synchronized(lock) { bucketFor(CivilMonth.of(CivilDate.today())) } }"
+              in t)
+    af = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/stats/"
+                            "ArtistFacts.kt")
+    if os.path.exists(af):
+        t = read(af)
+        check("the artist facts are read off the main thread",
+              "private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)" in t
+              and "scope.launch {\n            load()\n            worker()\n        }" in t)
+
     print()
     for c in ok:
         print(f"  PASS  {c}")
@@ -3232,7 +3348,7 @@ def strip(root):
                strip_ui_entry_points,
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
                strip_cold_start_alloc, strip_launch_paging, strip_liked_music_walk,
-               strip_launch_lyrics,
+               strip_launch_lyrics, strip_laya_only_launch,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
