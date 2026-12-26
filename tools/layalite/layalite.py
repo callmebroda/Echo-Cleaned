@@ -20,6 +20,19 @@ import time
 UPSTREAM = "https://github.com/impin2rex/Laya.git"
 APP_ID = "com.broda.laya"
 
+# Upstream's app/src/main/baseline-prof.txt, rule for rule. Nothing here rewrites
+# it: build 10 added a profile rule that replaced these twelve lines with wildcard
+# rules over two dozen packages, and build 11 — the first build whose rules
+# actually matched a method — measured worse than build 9 on the same trace
+# (30.49 s of app CPU against 26.90 s, Jit thread pool 9.16 s against 8.91 s,
+# RenderThread 2.74 s against 1.96 s). The file is shipped as upstream wrote it,
+# and the verify check below holds it there.
+UPSTREAM_BASELINE_RULES = [
+    "HSPLcom/music/laya/**->**(**)**",
+    "HSPLcom/my/kizzy/**->**(**)**",
+    "Lcom/music/laya/**;",
+]
+
 CHANGES = []
 UPSTREAM_SHA = ""
 
@@ -195,112 +208,6 @@ def strip_app_gradle(root):
         write(p, s)
         log("gradle", f"single variant, arm64-v8a only, applicationId {APP_ID}, debug-signed release")
 
-
-# --------------------------------------------------------------------------
-# baseline profile
-# --------------------------------------------------------------------------
-
-# The packages the shipped baseline profile AOT-compiles: everything a cold
-# start runs through, for any phone rather than for one benchmark device.
-# Each of these is a wildcard rule over the whole package, so the profile is a
-# superset of any cold-start journey and does not depend on a capture.
-#
-# Only packages that exist in the built APK are listed — checked against the
-# dex of a build — and the large cold ones are left out on purpose:
-# org/bouncycastle (~5,800 classes, TLS only), org/mozilla/javascript (Rhino),
-# org/jsoup and com/fleeksoft/ksoup (HTML), com/google/protobuf,
-# com/hierynomus (SMB), net/engio (the event bus SMBJ drags in).
-PROFILE_PACKAGES = [
-    "com/music/laya",            # the app
-    "com/my/kizzy",              # the media-session library the player is built on
-    "com/metrolist/innertubex",  # the stream resolver
-    "androidx/compose",          # the UI is Compose: runtime, ui, foundation, material3
-    "androidx/media3",           # playback, session, exoplayer
-    "androidx/lifecycle",
-    "androidx/activity",
-    "androidx/appcompat",
-    "androidx/core",
-    "androidx/collection",
-    "androidx/savedstate",
-    "androidx/window",
-    "androidx/emoji2",
-    "androidx/startup",
-    "androidx/profileinstaller",
-    "androidx/tracing",
-    "kotlin",                    # the stdlib (does not match kotlinx)
-    "kotlinx/coroutines",
-    "kotlinx/serialization",
-    "okio",
-    "okhttp3",
-    "io/ktor",
-    "com/google/common",
-    "coil3",                     # artwork loading
-]
-
-BASELINE_PROFILE_HEAD = """\
-# Laya Cleaned's baseline profile: ahead-of-time compilation for everything a
-# cold start executes, on any phone.
-#
-# Upstream ships twelve lines — the app's own package and Kizzy's — and leaves
-# the rest to the libraries' own profiles. Those cover the libraries' own
-# benchmarked journeys, not the code this app's launch actually runs: Compose,
-# Media3, coroutines, OkHttp/Ktor and the Kotlin stdlib were not in it. On the
-# first cold start after install ART therefore JIT-compiled nearly everything
-# the launch touched, and the Jit thread pool was the largest single thread in
-# the trace — 8.91 s of a 20 s cold start, against 6.82 s on main.
-#
-# Wildcards, not a recorded profile, and deliberately: a recorded profile is
-# one device's journey — a flagship's, on a warm filesystem — while the phones
-# this has to be fast on are the cheap ones. Every method of the packages a
-# launch runs through is covered here, so the profile is a superset of any
-# cold start on any hardware, and no capture is needed to regenerate it.
-#
-# Only packages present in the APK are listed (checked against the built dex),
-# and the large cold ones are left out: BouncyCastle, Rhino, jsoup/ksoup,
-# protobuf, SMBJ.
-#
-# Deliberately conservative on the addon, source and decoder paths: the
-# extension/addon JavaScript engines (Rhino, QuickJS), NewPipe's extractor and
-# the SMB/WebDAV clients are not listed, and the profile touches nothing of
-# theirs beyond the app's own package. A baseline profile is only a compile
-# hint — it cannot change what loads — but there is no reason to spend
-# install-time dexopt on code no cold start runs.
-"""
-
-
-def strip_baseline_profile(root):
-    """Ship a universal baseline profile instead of upstream's twelve lines.
-
-    `app/src/main/baseline-prof.txt` is what AGP compiles into
-    `assets/dexopt/baseline.prof`, which the platform's dex2oat reads at install
-    (API 31+) and `androidx.profileinstaller` installs on older releases. It is
-    a text profile of wildcard rules; upstream's is 12 lines / 643 bytes, so
-    almost nothing was AOT-compiled on a first launch and ART compiled it at
-    runtime instead.
-
-    Rewritten here to cover the app's packages and the launch-critical library
-    code (see [PROFILE_PACKAGES]). Rules are wildcards over whole packages, so
-    nothing is tied to one device or one recorded journey, and every package
-    listed exists in the built APK.
-
-    The return type is a wildcard too (`->**(**)**`): a rule is
-    `[flags]Lclass;->name(params)return`, and upstream's `->**(**)` stops before
-    the return type, so it matches no method at all. That is why the profile of
-    build 9 had zero hot methods from `com/music/laya` — every app method was
-    still JIT-compiled at launch.
-    """
-    p = os.path.join(root, "app/src/main/baseline-prof.txt")
-    if not os.path.exists(p):
-        raise RuleError("app/src/main/baseline-prof.txt is missing")
-    lines = [BASELINE_PROFILE_HEAD.rstrip("\n"), ""]
-    for pkg in PROFILE_PACKAGES:
-        lines.append(f"HSPL{pkg}/**->**(**)**")
-    # upstream's class rule for the app's own package, kept
-    lines.append("Lcom/music/laya/**;")
-    write(p, "\n".join(lines) + "\n")
-    log("profile",
-        f"the baseline profile covers {len(PROFILE_PACKAGES)} packages, "
-        "not upstream's two")
 
 
 def strip_liquid_glass(root):
@@ -3665,24 +3572,18 @@ def verify(root):
     check("no abi splits", "isUniversalApk" not in g)
     check("release is signed", 'signingConfig = signingConfigs.getByName("debug")' in g)
 
-    # ── the baseline profile ──
+    # ── the baseline profile is upstream's own ──
+    # Builds 10 and 11 rewrote app/src/main/baseline-prof.txt into wildcard rules
+    # over two dozen packages. Build 11 measured worse than build 9 on the same
+    # trace (30.49 s of app CPU against 26.90 s), so the file is left exactly as
+    # upstream ships it and this check keeps it that way.
     bp = os.path.join(root, "app/src/main/baseline-prof.txt")
     check("the baseline profile exists", os.path.exists(bp))
     if os.path.exists(bp):
         rules = [l.strip() for l in read(bp).splitlines()
                  if l.strip() and not l.strip().startswith("#")]
-        check("the baseline profile keeps the app's own packages",
-              "HSPLcom/music/laya/**->**(**)**" in rules
-              and "HSPLcom/my/kizzy/**->**(**)**" in rules)
-        missing = [pk for pk in PROFILE_PACKAGES if f"HSPL{pk}/**->**(**)**" not in rules]
-        check("the baseline profile covers the cold-start library code",
-              not missing, str(missing))
-        check("the baseline profile is wildcards, not a recorded journey",
-              bool(rules)
-              and all(r.endswith("->**(**)**") or r.endswith(";") for r in rules))
-        check("the baseline profile is broader than upstream's twelve lines",
-              len(rules) >= len(PROFILE_PACKAGES) + 1,
-              f"{len(rules)} rules")
+        check("the baseline profile is upstream's, not rewritten",
+              rules == UPSTREAM_BASELINE_RULES, str(rules))
 
     # ── liquid glass is off for good ──
     _lg = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/"
@@ -4318,7 +4219,7 @@ def fetch(dest, ref):
 
 
 def strip(root):
-    for fn in (strip_settings, strip_app_gradle, strip_baseline_profile, strip_liquid_glass, unlock_dolby, strip_update_check,
+    for fn in (strip_settings, strip_app_gradle, strip_liquid_glass, unlock_dolby, strip_update_check,
                neutralise_launch_work, strip_music_recognition, strip_cast_and_wear,
                strip_ui_entry_points,
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,

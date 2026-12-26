@@ -18,7 +18,6 @@ python3 layalite.py verify --dest ./x
 |---|---|
 | `modules` | `:tv`, `:wearos`, `:desktopApp`, `:desktopUi` dropped from the build — phone APK only |
 | `gradle` | single variant, `arm64-v8a` only, `applicationId` set, release signed with the debug key |
-| `profile` | the shipped baseline profile covers the launch, not just the app's own package: `app/src/main/baseline-prof.txt` is rewritten to wildcard rules over the app's packages and the cold-start library code (Compose, Media3, lifecycle, coroutines, serialization, Ktor/OkHttp/okio, the Kotlin stdlib, Coil), with the return type wildcarded as well (`->**(**)**` — upstream's `->**(**)` stops before the return type and matched no method, which is why build 9's `assets/dexopt/baseline.prof` had zero hot methods from `com/music/laya` and ART JIT-compiled the launch: 8.91 s of the 20 s trace). Wildcards rather than a recorded profile, so it holds for any phone; cold packages (BouncyCastle, Rhino, QuickJS, NewPipe, protobuf, SMBJ, jsoup) are left out |
 | `glass` | liquid glass is off for good, the way the animated cover is: `AppSettings.liquidGlass` defaults to false, the stored value is ignored when the preferences load, and `setLiquidGlass` cannot turn it on. The key, the settings row, its strings and the composables stay, so the settings screen still opens and the row shows as unavailable |
 | `abi` | non-arm64 `jniLibs` deleted |
 | `res` | non-English `values-*` removed, in `res` and in the Compose resources; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
@@ -39,6 +38,13 @@ python3 layalite.py verify --dest ./x
 | `ci` | `build-laya.yml`, triggered by `laya-v*` tags or manually |
 
 ## Notes
+
+The baseline profile is left exactly as upstream ships it. Builds 10 and 11
+rewrote `app/src/main/baseline-prof.txt` into wildcard rules over two dozen
+packages; build 11 — the first build whose rules matched a method — measured
+worse than build 9 on the same trace (app CPU 30.49 s against 26.90 s, Jit
+thread pool 9.16 s against 8.91 s, main thread 7.88 s against 6.82 s), so the
+rule is gone and a verify check holds the file to upstream's own three rules.
 
 Laya compiles C++ through `externalNativeBuild`, so the workflow installs the NDK and CMake —
 something the Echo pipeline never needed.
