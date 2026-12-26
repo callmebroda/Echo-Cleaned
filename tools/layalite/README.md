@@ -19,6 +19,7 @@ python3 layalite.py verify --dest ./x
 | `modules` | `:tv`, `:wearos`, `:desktopApp`, `:desktopUi` dropped from the build — phone APK only |
 | `gradle` | single variant, `arm64-v8a` only, `applicationId` set, release signed with the debug key |
 | `glass` | liquid glass is off for good, the way the animated cover is: `AppSettings.liquidGlass` defaults to false, the stored value is ignored when the preferences load, and `setLiquidGlass` cannot turn it on. The key, the settings row, its strings and the composables stay, so the settings screen still opens and the row shows as unavailable |
+| `reads` | the two files `LayaApplication.onCreate` opened on the main thread at every launch, for data nothing at launch reads, are opened on first use instead: `YouTubeOriginals.init` (a SharedPreferences file parsed and copied entry by entry, up to 2,000 of them, on a `startup-records` thread that `onCreate` joined) and `LyricsPicks.install` (a text file read and split into a map, up to 2,000 lines). The remembered uploads are read when a source row is matched to one, the picks when a track's lyrics are looked up |
 | `abi` | non-arm64 `jniLibs` deleted |
 | `res` | non-English `values-*` removed, in `res` and in the Compose resources; `ldpi`/`mdpi`/`tvdpi` removed with orphan relocation |
 | `recognition` | music recognition removed: Shazam package, screen, tile, launcher shortcut, routes, manifest components |

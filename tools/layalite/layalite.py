@@ -3558,6 +3558,188 @@ def write_report(root, sha, started):
 # verify
 # --------------------------------------------------------------------------
 
+def strip_launch_reads(root):
+    """The two launch file reads that nothing at launch reads.
+
+    `LayaApplication.onCreate` opens two files on the main thread before the
+    first frame, and neither is read until the listener has played something:
+
+    * **`YouTubeOriginals.init`** opens a SharedPreferences file, calls
+      `prefs.all` — which blocks the calling thread until the file has been
+      read and parsed — and copies up to MAX_REMEMBERED (2,000) entries into a
+      map. Only a source row being matched to a YouTube upload reads it (the
+      "revert to original" path and the stream fallback), and the record was
+      opened on a `startup-records` thread that `onCreate` joined, so the main
+      thread waited for it anyway.
+
+    * **`LyricsPicks.install`** reads a text file and splits up to MAX_PICKS
+      (2,000) lines into a map, on the main thread, at every cold start. Only a
+      lyrics lookup reads it — the listener picking a source for a track's
+      lyrics.
+
+    Both record where the data lives and open it the first time it is asked
+    for, on whichever thread asks. Nothing at launch asks.
+    """
+    # ── the remembered YouTube uploads ──
+    p = os.path.join(root, "app/src/main/java/com/music/laya/playback/YouTubeOriginals.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    private lateinit var prefs: SharedPreferences\n"
+        "\n"
+        "    /** Track key → YouTube video id. */\n"
+        "    private val ids = ConcurrentHashMap<String, String>()\n"
+        "\n"
+        "    fun init(context: Context) {\n"
+        "        prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)\n"
+        "        prefs.all.forEach { (key, value) -> (value as? String)?.let { ids[key] = it } }\n"
+        "    }\n"
+        "\n"
+        "    fun of(trackKey: String?): String? = trackKey?.let { ids[it] }\n"), (
+        "    private var appContext: Context? = null\n"
+        "    private var prefs: SharedPreferences? = null\n"
+        "    private var loaded = false\n"
+        "\n"
+        "    /** Track key → YouTube video id. */\n"
+        "    private val ids = ConcurrentHashMap<String, String>()\n"
+        "\n"
+        "    /**\n"
+        "     * Records the context, and nothing else. The file is opened the first time a\n"
+        "     * source row is matched to an upload, which is the only thing that reads it:\n"
+        "     * opening it in `onCreate` put a prefs read of up to 2,000 entries, and a join\n"
+        "     * on the main thread, into every cold start for a map no launch path reads.\n"
+        "     */\n"
+        "    fun init(context: Context) {\n"
+        "        appContext = context.applicationContext\n"
+        "    }\n"
+        "\n"
+        "    /** Opens the file once, on whichever thread first needs it. */\n"
+        "    @Synchronized\n"
+        "    private fun ensureLoaded() {\n"
+        "        if (loaded) return\n"
+        "        loaded = true\n"
+        "        val opened = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return\n"
+        "        prefs = opened\n"
+        "        opened.all.forEach { (key, value) -> (value as? String)?.let { ids[key] = it } }\n"
+        "    }\n"
+        "\n"
+        "    fun of(trackKey: String?): String? {\n"
+        "        ensureLoaded()\n"
+        "        return trackKey?.let { ids[it] }\n"
+        "    }\n"),
+        "YouTubeOriginals lazy open")
+    s = _swap_text(s, (
+        "    fun startLookup(trackKey: String): Boolean =\n"
+        "        ids[trackKey] == null && trackKey !in missed && lookingUp.add(trackKey)\n"), (
+        "    fun startLookup(trackKey: String): Boolean {\n"
+        "        ensureLoaded()\n"
+        "        return ids[trackKey] == null && trackKey !in missed && lookingUp.add(trackKey)\n"
+        "    }\n"),
+        "YouTubeOriginals startLookup")
+    s = _swap_text(s, (
+        "    fun remember(trackKey: String?, videoId: String?) {\n"
+        "        if (trackKey.isNullOrBlank() || videoId.isNullOrBlank() || ids[trackKey] == videoId) return\n"), (
+        "    fun remember(trackKey: String?, videoId: String?) {\n"
+        "        ensureLoaded()\n"
+        "        if (trackKey.isNullOrBlank() || videoId.isNullOrBlank() || ids[trackKey] == videoId) return\n"),
+        "YouTubeOriginals remember")
+    s = _swap_text(s, (
+        "            if (::prefs.isInitialized) prefs.edit().clear().apply()\n"
+        "        }\n"
+        "        ids[trackKey] = videoId\n"
+        "        if (::prefs.isInitialized) prefs.edit().putString(trackKey, videoId).apply()\n"), (
+        "            prefs?.edit()?.clear()?.apply()\n"
+        "        }\n"
+        "        ids[trackKey] = videoId\n"
+        "        prefs?.edit()?.putString(trackKey, videoId)?.apply()\n"),
+        "YouTubeOriginals remember write")
+    write(p, s)
+
+    # ── where it is opened: the context only, on the main thread, no join ──
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        // The YouTube upload each source row was matched to. Its prefs file is\n"
+        "        // read and parsed on the calling thread and `prefs.all` copies every\n"
+        "        // entry, so it opens here — off the main thread, and joined with it\n"
+        "        // below before anything can read it.\n"
+        "        val recordsInit = thread(name = \"startup-records\") {\n"
+        "            com.music.laya.playback.YouTubeOriginals.init(this)\n"
+        "        }\n"), (
+        "        // The YouTube upload each source row was matched to. Only the context is\n"
+        "        // recorded here: the file is opened the first time a source row is matched\n"
+        "        // to an upload, which is the only thing that reads it. No thread, and\n"
+        "        // nothing to join before the first frame.\n"
+        "        com.music.laya.playback.YouTubeOriginals.init(this)\n"),
+        "LayaApplication YouTubeOriginals init")
+    s = _drop_text(s, "        recordsInit.join()\n", "LayaApplication records join")
+    write(p, s)
+
+    # ── the lyrics picks ──
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/lyrics/LyricsPicks.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    /** Reads the saved picks from [path] and saves every later one there. */\n"
+        "    fun install(path: Path) {\n"
+        "        val saved = runCatching { fs.read(path) { readUtf8() } }.getOrNull().orEmpty()\n"
+        "        synchronized(lock) {\n"
+        "            file = path\n"
+        "            saved.lineSequence().forEach { line ->\n"
+        "                val id = line.substringBefore('\\t')\n"
+        "                val source = LyricsSource.entries.firstOrNull { it.name == line.substringAfter('\\t', \"\") }\n"
+        "                if (id.isNotEmpty() && source != null && id !in picks) picks[id] = source\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    operator fun get(videoId: String): LyricsSource? = synchronized(lock) { picks[videoId] }\n"), (
+        "    private var loaded = false\n"
+        "\n"
+        "    /**\n"
+        "     * Records where the picks live, and saves every later one there. The file is\n"
+        "     * read the first time a pick is asked for or written — after the listener has\n"
+        "     * played a track and opened its lyrics. Reading it in `onCreate` was a file\n"
+        "     * read and a split of up to 2,000 lines on the main thread before the first\n"
+        "     * frame, for a map no launch path reads.\n"
+        "     */\n"
+        "    fun install(path: Path) {\n"
+        "        synchronized(lock) {\n"
+        "            file = path\n"
+        "            loaded = false\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    /** Reads the saved picks once, on whichever thread first needs them. */\n"
+        "    private fun ensureLoaded() {\n"
+        "        if (loaded) return\n"
+        "        loaded = true\n"
+        "        val path = file ?: return\n"
+        "        val saved = runCatching { fs.read(path) { readUtf8() } }.getOrNull().orEmpty()\n"
+        "        saved.lineSequence().forEach { line ->\n"
+        "            val id = line.substringBefore('\\t')\n"
+        "            val source = LyricsSource.entries.firstOrNull { it.name == line.substringAfter('\\t', \"\") }\n"
+        "            if (id.isNotEmpty() && source != null && id !in picks) picks[id] = source\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    operator fun get(videoId: String): LyricsSource? = synchronized(lock) {\n"
+        "        ensureLoaded()\n"
+        "        picks[videoId]\n"
+        "    }\n"),
+        "LyricsPicks lazy open")
+    s = _swap_text(s, (
+        "    operator fun set(videoId: String, source: LyricsSource) {\n"
+        "        synchronized(lock) {\n"
+        "            picks.remove(videoId)\n"), (
+        "    operator fun set(videoId: String, source: LyricsSource) {\n"
+        "        synchronized(lock) {\n"
+        "            ensureLoaded()\n"
+        "            picks.remove(videoId)\n"),
+        "LyricsPicks set")
+    write(p, s)
+    log("launch", "the YouTube originals memory and the lyrics picks are opened on first use, "
+                 "not on the main thread at launch")
+
+
 def verify(root):
     ok, bad = [], []
 
@@ -3996,14 +4178,44 @@ def verify(root):
     # the last Laya-only launch inits: the YouTube originals memory and the models wipe
     if os.path.exists(la_app):
         t = read(la_app)
-        rec = t.split('thread(name = "startup-records")')[1].split("recordsInit.join()")[0] \
-            if 'thread(name = "startup-records")' in t else ""
-        ini = t.split('thread(name = "startup-init")')[1].split("val recordsInit")[0] \
+        ini = t.split('thread(name = "startup-init")')[1] \
+                 .split("com.music.laya.playback.YouTubeOriginals.init(this)")[0] \
             if 'thread(name = "startup-init")' in t else ""
-        check("the remembered YouTube uploads open off the main thread",
-              "\n        com.music.laya.playback.YouTubeOriginals.init(this)\n" not in t
-              and "YouTubeOriginals.init(this)" in rec
-              and "recordsInit.join()" in t)
+        check("the remembered YouTube uploads are opened on first use, not at launch",
+              "        com.music.laya.playback.YouTubeOriginals.init(this)\n" in t
+              and 'thread(name = "startup-records")' not in t
+              and "recordsInit" not in t)
+        yto = os.path.join(root, "app/src/main/java/com/music/laya/playback/YouTubeOriginals.kt")
+        if os.path.exists(yto):
+            y = read(yto)
+            check("the YouTube originals file is read on first use",
+                  "    @Synchronized\n"
+                  "    private fun ensureLoaded() {\n"
+                  "        if (loaded) return\n"
+                  "        loaded = true\n" in y
+                  and "    fun init(context: Context) {\n"
+                      "        appContext = context.applicationContext\n"
+                      "    }\n" in y)
+            check("the YouTube originals are still remembered across launches",
+                  "prefs?.edit()?.putString(trackKey, videoId)?.apply()" in y
+                  and "opened.all.forEach" in y)
+        lpk = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/lyrics/"
+                                 "LyricsPicks.kt")
+        if os.path.exists(lpk):
+            y = read(lpk)
+            check("the lyrics picks are read on first use, not at launch",
+                  "    fun install(path: Path) {\n"
+                  "        synchronized(lock) {\n"
+                  "            file = path\n"
+                  "            loaded = false\n"
+                  "        }\n"
+                  "    }\n" in y
+                  and "    private fun ensureLoaded() {\n"
+                      "        if (loaded) return\n" in y)
+            check("a lyrics pick still loads the saved picks before it writes",
+                  "        synchronized(lock) {\n"
+                  "            ensureLoaded()\n"
+                  "            picks.remove(videoId)\n" in y)
         check("the models folder is wiped off the main thread",
               "\n        java.io.File(filesDir, \"models\").deleteRecursively()\n" not in t
               and 'java.io.File(filesDir, "models").deleteRecursively()' in ini)
@@ -4225,7 +4437,8 @@ def strip(root):
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
                strip_cold_start_alloc, strip_launch_paging, strip_liked_music_walk,
                strip_launch_lyrics, strip_laya_only_launch,
-               strip_downloads, strip_launch_deferrals, strip_launch_refresh, strip_cache_floor,
+               strip_downloads, strip_launch_reads, strip_launch_deferrals, strip_launch_refresh,
+               strip_cache_floor,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
