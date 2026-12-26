@@ -282,19 +282,60 @@ def strip_baseline_profile(root):
     code (see [PROFILE_PACKAGES]). Rules are wildcards over whole packages, so
     nothing is tied to one device or one recorded journey, and every package
     listed exists in the built APK.
+
+    The return type is a wildcard too (`->**(**)**`): a rule is
+    `[flags]Lclass;->name(params)return`, and upstream's `->**(**)` stops before
+    the return type, so it matches no method at all. That is why the profile of
+    build 9 had zero hot methods from `com/music/laya` — every app method was
+    still JIT-compiled at launch.
     """
     p = os.path.join(root, "app/src/main/baseline-prof.txt")
     if not os.path.exists(p):
         raise RuleError("app/src/main/baseline-prof.txt is missing")
     lines = [BASELINE_PROFILE_HEAD.rstrip("\n"), ""]
     for pkg in PROFILE_PACKAGES:
-        lines.append(f"HSPL{pkg}/**->**(**)")
+        lines.append(f"HSPL{pkg}/**->**(**)**")
     # upstream's class rule for the app's own package, kept
     lines.append("Lcom/music/laya/**;")
     write(p, "\n".join(lines) + "\n")
     log("profile",
         f"the baseline profile covers {len(PROFILE_PACKAGES)} packages, "
         "not upstream's two")
+
+
+def strip_liquid_glass(root):
+    """Liquid glass is off for good, the way the animated cover is.
+
+    `AppSettings.liquidGlass` defaults to true, and on Android 12+ that puts a
+    backdrop capture, a blur and a lens pass behind the floating nav bar and
+    the top bar on every frame. Nothing here needs the effect, so it is pinned
+    off at the source: the flow defaults to false, the stored value is ignored
+    when the preferences load, and `setLiquidGlass` cannot turn it on.
+
+    The setting's key, its row in the settings sheet, its strings and the
+    composables stay — the row simply shows as unavailable, as it already does
+    on Android 11, and the screen still opens.
+    """
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/"
+                           "AppSettings.kt")
+    s = read(p)
+    s = _swap_text(s, "val liquidGlass = MutableStateFlow(true)",
+                   "val liquidGlass = MutableStateFlow(false)", "liquidGlass default")
+    s = _swap_text(s, "liquidGlass.value = prefs.getBoolean(KEY_LIQUID_GLASS, true)",
+                   "liquidGlass.value = false", "liquidGlass load")
+    s = _swap_text(s, (
+        "    fun setLiquidGlass(value: Boolean) {\n"
+        "        liquidGlass.value = value\n"
+        "        prefs.edit().putBoolean(KEY_LIQUID_GLASS, value).apply()\n"
+        "    }\n"), (
+        "    fun setLiquidGlass(value: Boolean) {\n"
+        "        // Off for good: the glass is a backdrop capture, a blur and a lens\n"
+        "        // pass on every frame the bar is on screen.\n"
+        "        liquidGlass.value = false\n"
+        "    }\n"), "setLiquidGlass")
+    write(p, s)
+    log("glass", "liquid glass forced off at the source: no backdrop capture, no blur, "
+                 "and the switch cannot turn it back on")
 
 
 def unlock_dolby(root):
@@ -3631,16 +3672,42 @@ def verify(root):
         rules = [l.strip() for l in read(bp).splitlines()
                  if l.strip() and not l.strip().startswith("#")]
         check("the baseline profile keeps the app's own packages",
-              "HSPLcom/music/laya/**->**(**)" in rules
-              and "HSPLcom/my/kizzy/**->**(**)" in rules)
-        missing = [pk for pk in PROFILE_PACKAGES if f"HSPL{pk}/**->**(**)" not in rules]
+              "HSPLcom/music/laya/**->**(**)**" in rules
+              and "HSPLcom/my/kizzy/**->**(**)**" in rules)
+        missing = [pk for pk in PROFILE_PACKAGES if f"HSPL{pk}/**->**(**)**" not in rules]
         check("the baseline profile covers the cold-start library code",
               not missing, str(missing))
         check("the baseline profile is wildcards, not a recorded journey",
-              bool(rules) and all(r.endswith("**)") or r.endswith(";") for r in rules))
+              bool(rules)
+              and all(r.endswith("->**(**)**") or r.endswith(";") for r in rules))
         check("the baseline profile is broader than upstream's twelve lines",
               len(rules) >= len(PROFILE_PACKAGES) + 1,
               f"{len(rules)} rules")
+
+    # ── liquid glass is off for good ──
+    _lg = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/"
+                             "AppSettings.kt")
+    if os.path.exists(_lg):
+        t = read(_lg)
+        check("liquid glass stays off",
+              "val liquidGlass = MutableStateFlow(false)" in t
+              and "getBoolean(KEY_LIQUID_GLASS, true)" not in t
+              and "fun setLiquidGlass(value: Boolean) {\n"
+                  "        // Off for good: the glass is a backdrop capture, a blur and a lens\n"
+                  "        // pass on every frame the bar is on screen.\n"
+                  "        liquidGlass.value = false" in t)
+        check("the liquid glass setting key is kept",
+              'private const val KEY_LIQUID_GLASS = "liquid_glass"' in t)
+    _lgrow = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/"
+                                "SettingsSheet.kt")
+    if os.path.exists(_lgrow):
+        t = read(_lgrow)
+        check("the liquid glass settings row is kept",
+              'val liquidGlassTitle = stringResource(Res.string.liquid_glass)' in t
+              and "AppSettings.liquidGlass.collectAsStateWithLifecycle()" in t)
+    _lgcomp = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/components/"
+                                 "LiquidGlass.kt")
+    check("the liquid glass composables are kept", os.path.exists(_lgcomp))
 
     st = read(os.path.join(root, "settings.gradle.kts"))
     gone = [m for m in (":tv", ":wearos", ":desktopApp", ":desktopUi") if f'include("{m}")' in st]
@@ -4251,7 +4318,7 @@ def fetch(dest, ref):
 
 
 def strip(root):
-    for fn in (strip_settings, strip_app_gradle, strip_baseline_profile, unlock_dolby, strip_update_check,
+    for fn in (strip_settings, strip_app_gradle, strip_baseline_profile, strip_liquid_glass, unlock_dolby, strip_update_check,
                neutralise_launch_work, strip_music_recognition, strip_cast_and_wear,
                strip_ui_entry_points,
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
