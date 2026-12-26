@@ -1878,6 +1878,628 @@ def strip_laya_only_launch(root):
     log("launch", "the models folder wipe runs on the startup-init thread, not the main one")
 
 
+def strip_downloads(root):
+    """Remove the offline-downloads feature: its UI, its service, its record and its init.
+
+    Nothing in this build downloads songs. What goes:
+
+    * the download manager sheet and the top-bar button that opens it
+      (`DownloadManagerSheet.kt`, `showDownloadManager`, `TopBarDownloadButton`);
+    * the download rows and buttons — the song menu's `DownloadRow`, the
+      release menu's "Download all" and "Delete download", the release header's
+      download button, the settings group (download quality, Wi-Fi only,
+      export compatible downloads), the Downloads folder on the Library page
+      and its "On device" shelf, the per-row and selection download buttons in
+      a device folder, and the Android Auto "Downloads" folder;
+    * the `DownloadService` foreground service (its manifest entry and file);
+    * `Downloads.init` at launch, and the three JSON blobs it decoded out of
+      SharedPreferences (`downloaded_tracks`, `downloaded_tracks_metadata`,
+      `downloaded_collections`) — with `init` gone the record stays empty, so
+      nothing is persisted or read back and no download storage is touched;
+    * `Downloads.enqueue`, made a no-op: the one door into the queue, so every
+      remaining call site is inert.
+
+    The download engine files stay (they are shared with WebDAV upload tagging
+    and local FLAC playback) but nothing can reach them: the queue is never
+    filled and the service is gone.
+    """
+    # ── the download record: no init, no JSON blobs, no queue ────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/download/Downloads.kt")
+    s = read(p)
+    for imp in (
+        "import android.content.SharedPreferences\n",
+        "import kotlinx.serialization.builtins.MapSerializer\n",
+        "import kotlinx.serialization.builtins.serializer\n",
+        "import kotlinx.serialization.json.Json\n",
+    ):
+        s = _drop_text(s, imp, f"Downloads import {imp.strip()}")
+    s = _swap_text(s, (
+        "    private const val TAG = \"Laya\"\n"
+        "    private const val KEY_SAVED_METADATA = \"downloaded_tracks_metadata\"\n"
+        "    private const val KEY_SAVED_COLLECTIONS = \"downloaded_collections\"\n"
+        "\n"
+        "    private lateinit var prefs: SharedPreferences\n"
+        "    private val json = Json { ignoreUnknownKeys = true }\n"
+        "    private val serializer = MapSerializer(String.serializer(), String.serializer())\n"
+        "    private val metadataSerializer = MapSerializer(String.serializer(), SavedSongMetadata.serializer())\n"
+        "    private val collectionSerializer = MapSerializer(String.serializer(), SavedCollection.serializer())\n"), (
+        "    private const val TAG = \"Laya\"\n"),
+        "Downloads record fields")
+    s = _drop_text(s, (
+        "    fun init(context: Context) {\n"
+        "        prefs = context.getSharedPreferences(\"laya_settings\", Context.MODE_PRIVATE)\n"
+        "        _saved.value = runCatching {\n"
+        "            json.decodeFromString(serializer, prefs.getString(KEY_SAVED, null) ?: \"{}\")\n"
+        "        }.getOrDefault(emptyMap())\n"
+        "        _savedMetadata.value = runCatching {\n"
+        "            json.decodeFromString(metadataSerializer, prefs.getString(KEY_SAVED_METADATA, null) ?: \"{}\")\n"
+        "        }.getOrDefault(emptyMap())\n"
+        "        _collections.value = runCatching {\n"
+        "            json.decodeFromString(collectionSerializer, prefs.getString(KEY_SAVED_COLLECTIONS, null) ?: \"{}\")\n"
+        "        }.getOrDefault(emptyMap())\n"
+        "    }\n\n"),
+        "Downloads.init")
+    s = _drop_text(s, "    private const val KEY_SAVED = \"downloaded_tracks\"\n",
+                   "Downloads KEY_SAVED")
+    s = _drop_text(s, (
+        "            if (::prefs.isInitialized) {\n"
+        "                prefs.edit()\n"
+        "                    .putString(KEY_SAVED_COLLECTIONS, json.encodeToString(collectionSerializer, map))\n"
+        "                    .apply()\n"
+        "            }\n"),
+        "Downloads collections persistence")
+    s = _drop_text(s, (
+        "        if (!::prefs.isInitialized) return\n"
+        "        synchronized(recordLock) {\n"
+        "            prefs.edit()\n"
+        "                .putString(KEY_SAVED, json.encodeToString(serializer, savedMap))\n"
+        "                .putString(KEY_SAVED_METADATA, json.encodeToString(metadataSerializer, metaMap))\n"
+        "                .apply()\n"
+        "        }\n"),
+        "Downloads record persistence")
+    s = _blank_body(s,
+        "    fun enqueue(context: Context, song: Song, from: String? = null)",
+        "", "Downloads.enqueue")
+    write(p, s)
+    log("downloads", "the download record has no init, no JSON blobs and no queue: enqueue is a no-op")
+
+    # ── the launch init: gone, with the record it decoded ────────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+    s = _drop_text(s, "import com.music.laya.download.Downloads\n", "LayaApplication Downloads import")
+    s = _swap_text(s, (
+        "        // Lyrics kept for downloads, the provider picked per song, and the writer that puts a pick into the file.\n"
+        "        com.music.laya.data.lyrics.SavedLyrics.install(java.io.File(filesDir, \"saved-lyrics\").toOkioPath())\n"
+        "        com.music.laya.data.lyrics.LyricsPicks.install(java.io.File(filesDir, \"lyrics-picks.tsv\").toOkioPath())\n"
+        "        com.music.laya.data.lyrics.SavedLyrics.fileWriter = { id, lines ->\n"
+        "            com.music.laya.download.Downloads.rewriteLyrics(this, id, lines)\n"
+        "        }\n"), (
+        "        // Lyrics kept for downloads, the provider picked per song, and the writer that puts a pick into the file.\n"
+        "        com.music.laya.data.lyrics.SavedLyrics.install(java.io.File(filesDir, \"saved-lyrics\").toOkioPath())\n"
+        "        com.music.laya.data.lyrics.LyricsPicks.install(java.io.File(filesDir, \"lyrics-picks.tsv\").toOkioPath())\n"),
+        "LayaApplication download lyric writer")
+    s = _swap_text(s, (
+        "        // What's already saved to Downloads, so the song menu can say so\n"
+        "        // without a media-store query per row.\n"
+        "\n"
+        "        // Decoding the download record is three JSON blobs whose size follows the\n"
+        "        // size of the listener's download library. It runs on its own thread and is\n"
+        "        // joined before onCreate returns, so nothing after startup sees it half\n"
+        "        // loaded while the first frame is not waiting on the decode itself.\n"
+        "        val downloadsInit = thread(name = \"startup-records\") {\n"
+        "            Downloads.init(this)\n"
+        "            // The YouTube upload each source row was matched to. Its prefs file is\n"
+        "            // read and parsed on the calling thread and `prefs.all` copies every\n"
+        "            // entry, so it opens here with the download record — off the main\n"
+        "            // thread, and joined with it below before anything can read it.\n"
+        "            com.music.laya.playback.YouTubeOriginals.init(this)\n"
+        "        }\n"), (
+        "        // The YouTube upload each source row was matched to. Its prefs file is\n"
+        "        // read and parsed on the calling thread and `prefs.all` copies every\n"
+        "        // entry, so it opens here — off the main thread, and joined with it\n"
+        "        // below before anything can read it.\n"
+        "        val recordsInit = thread(name = \"startup-records\") {\n"
+        "            com.music.laya.playback.YouTubeOriginals.init(this)\n"
+        "        }\n"),
+        "LayaApplication Downloads.init at launch")
+    s = _swap_text(s, "        downloadsInit.join()\n", "        recordsInit.join()\n",
+                   "LayaApplication records join")
+    write(p, s)
+    log("downloads", "no Downloads.init at launch; the startup-records thread opens only the YouTube originals")
+
+    # ── the foreground service: its manifest entry and its file ──────────
+    p = os.path.join(root, "app/src/main/AndroidManifest.xml")
+    s = read(p)
+    s = _drop_text(s, (
+        "\n        <!--\n"
+        "          Downloads. Not exported: it is started by the app and by its own\n"
+        "          cancel action, and nothing outside has any business queueing work.\n"
+        "        -->\n"
+        "        <service\n"
+        "            android:name=\".download.DownloadService\"\n"
+        "            android:exported=\"false\"\n"
+        "            android:foregroundServiceType=\"dataSync\" />\n"), "manifest DownloadService")
+    write(p, s)
+    for rel in (
+        "app/src/main/java/com/music/laya/download/DownloadService.kt",
+        "app/src/main/java/com/music/laya/ui/components/DownloadManagerSheet.kt",
+    ):
+        if not delete_path(root, rel):
+            raise RuleError(f"downloads: expected file not found: {rel}")
+    log("downloads", "DownloadService and the download manager sheet are deleted")
+
+    # ── the song menu's download row ─────────────────────────────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/components/SongActionsSheet.kt")
+    s = read(p)
+    s = _drop_lines(s, "        DownloadRow(song, palette, isOffline, onDownload)",
+                    "SongActionsSheet DownloadRow call")
+    s = _drop_decl(s,
+        "private fun DownloadRow(song: Song, palette: ArtworkPalette, isOffline: Boolean, onDownload: () -> Unit)",
+        "DownloadRow")
+    write(p, s)
+
+    # ── the release menu's download rows ─────────────────────────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/components/BrowseActionsSheet.kt")
+    s = read(p)
+    s = drop_block(s, r"onDownloadAll\?\.let \{ download ->", "release download-all row")
+    s = drop_block(s, r"if \(onDeleteDownload != null\) \{", "release delete-download row")
+    write(p, s)
+
+    # ── the release header's download button ─────────────────────────────
+    p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/DetailScreen.kt")
+    s = read(p)
+    s = _drop_text(s,
+        "                        onDownloadAll = folder?.onDownload?.let { download -> { download(songs) } },\n",
+        "DetailScreen onDownloadAll pass")
+    s = _drop_text(s, (
+        "                    // The song cache's copies, saved to Downloads in one go —\n"
+        "                    // from disk, so it works offline. See [LocalFolder.onDownload].\n"),
+        "DetailScreen download button comment")
+    s = drop_block(s, r"onDownloadAll\?\.let \{", "DetailScreen download button")
+    write(p, s)
+
+    # ── the settings group: download quality, Wi-Fi only, export ─────────
+    p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
+    s = read(p)
+    s = _drop_text(s, (
+        "        // Its own group rather than rows bolted onto the two above, because a\n"
+        "        // download is not a third kind of connection. The ceilings answer \"what\n"
+        "        // does this minute cost\"; these answer \"what am I keeping, and when may\n"
+        "        // it be fetched\" — and those two questions only make sense read\n"
+        "        // together, which is what puts them side by side here.\n"),
+        "SettingsSheet downloads group comment")
+    s = drop_block(s,
+        r"if \(host\.hasDownloads\) SearchableSettingsGroup\(search, SettingsCategory\.STORAGE, header = stringResource\(Res\.string\.downloads\)\) \{",
+        "SettingsSheet downloads group")
+    s = _drop_lines(s, "    var pickingDownloadQuality by remember { mutableStateOf(false) }",
+                    "SettingsSheet download quality state")
+    s = drop_block(s, r"if \(pickingDownloadQuality\) \{", "SettingsSheet download quality sheet")
+    write(p, s)
+
+    # ── the Library page's Downloads folder and On-device shelf ──────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/screens/LibraryPhoneParts.kt")
+    s = read(p)
+    s = _drop_text(s, (
+        "        link(\n"
+        "            stringResource(R.string.downloads),\n"
+        "            stringResource(R.string.downloaded_songs),\n"
+        "            \"local:downloads\",\n"
+        "        ),\n"), "LibraryPhoneParts Downloads link")
+    s = _blank_body(s,
+        "fun libraryDeviceItems(downloadedReleases: List<SavedCollection>): List<ShelfItem>",
+        "return emptyList()", "libraryDeviceItems")
+    s = _drop_lines(s, '    "local:downloads" -> Icons.Rounded.Download',
+                    "deviceFolderIcon Downloads")
+    write(p, s)
+
+    # ── a device folder's download buttons ───────────────────────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/screens/LocalFolder.kt")
+    s = read(p)
+    s = _drop_text(s, (
+        "                    trailing = folder.onDownload?.let { download ->\n"
+        "                        { RowDownloadButton(song, palette) { download(listOf(song)) } }\n"
+        "                    },\n"), "LocalFolder row download button")
+    s = drop_block(s, r"folder\.onDownload\?\.let \{ download ->",
+                   "LocalFolder selection download action")
+    s = _drop_decl(s,
+        "private fun RowDownloadButton(song: Song, palette: ArtworkPalette, onDownload: () -> Unit)",
+        "RowDownloadButton")
+    write(p, s)
+
+    # ── the row badge that marks a downloaded track ──────────────────────
+    p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/components/Common.kt")
+    s = read(p)
+    s = _blank_body(s,
+        "fun DownloadedBadge(videoId: String, tint: Color, modifier: Modifier = Modifier)",
+        "", "DownloadedBadge")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/AndroidAppUiHost.kt")
+    s = read(p)
+    s = _drop_text(s, "import com.music.laya.download.Downloads\n", "AndroidAppUiHost Downloads import")
+    s = _swap_text(s, (
+        "    @Composable\n"
+        "    override fun downloadedIds(): Set<String> {\n"
+        "        val saved by Downloads.saved.collectAsStateWithLifecycle()\n"
+        "        return saved.keys\n"
+        "    }\n"), (
+        "    @Composable\n"
+        "    override fun downloadedIds(): Set<String> = emptySet()\n"),
+        "AndroidAppUiHost downloadedIds")
+    write(p, s)
+
+    # ── the top-bar download manager and its sheet ───────────────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    s = read(p)
+    for imp in (
+        "import com.music.laya.download.DownloadSession\n",
+        "import com.music.laya.ui.components.DownloadManagerSheet\n",
+        "import com.music.laya.ui.components.TopBarDownloadButton\n",
+    ):
+        s = _drop_text(s, imp, f"MainActivity import {imp.strip()}")
+    s = _drop_text(s, (
+        "    /**\n"
+        "     * Whether the download manager is open.\n"
+        "     *\n"
+        "     * Not [rememberSaveable]: the list behind it does not survive the process\n"
+        "     * either (see [com.music.laya.download.DownloadSession]), and a sheet\n"
+        "     * restored over an empty one would be a manager with nothing to manage.\n"
+        "     */\n"
+        "    var showDownloadManager by remember { mutableStateOf(false) }\n"),
+        "MainActivity showDownloadManager")
+    s = _drop_text(s, (
+        "                            // Left of the account photo, and only there while\n"
+        "                            // there is a batch to report on — see\n"
+        "                            // [TopBarDownloadButton], which decides that for\n"
+        "                            // itself rather than being told.\n"
+        "                            TopBarDownloadButton(onClick = { showDownloadManager = true })\n"),
+        "MainActivity TopBarDownloadButton")
+    s = _drop_text(s, (
+        "        // ---- Download manager ----\n"
+        "        // The batch view of what the top-bar indicator is counting. Dismissing\n"
+        "        // it is what marks the batch seen, and marking it on the way *out*\n"
+        "        // rather than on the way in is deliberate: it is the outcome the user is\n"
+        "        // signing off on, and while the sheet is up there may not be one yet.\n"
+        "        if (showDownloadManager) {\n"
+        "            val closeDownloadManager = {\n"
+        "                showDownloadManager = false\n"
+        "                DownloadSession.markSeen()\n"
+        "            }\n"
+        "            BackHandler(onBack = closeDownloadManager)\n"
+        "            ModalBottomSheet(\n"
+        "                onDismissRequest = closeDownloadManager,\n"
+        "                containerColor = MaterialTheme.colorScheme.background,\n"
+        "            ) {\n"
+        "                DownloadManagerSheet(onDismiss = closeDownloadManager)\n"
+        "            }\n"
+        "        }\n"
+        "\n"), "MainActivity download manager sheet")
+    write(p, s)
+
+    # ── the WebDAV notification's doc no longer points at the deleted service ─
+    p = os.path.join(root, "app/src/main/java/com/music/laya/data/webdav/WebDavUploadNotifications.kt")
+    s = read(p)
+    s = _swap_text(s,
+        "    /** Distinct from downloads', which [DownloadService][com.music.laya.download.DownloadService] owns. */\n",
+        "    /** Its own notification channel. */\n",
+        "WebDavUploadNotifications DownloadService doc")
+    write(p, s)
+
+    # ── the Android Auto Downloads folder ────────────────────────────────
+    p = os.path.join(root, "app/src/main/java/com/music/laya/playback/PlaybackService.kt")
+    s = read(p)
+    s = _drop_lines(s,
+        "createFolderItem(MEDIA_DOWNLOADS_ID, getString(R.string.downloads), folderType = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED),",
+        "PlaybackService Android Auto Downloads folder")
+    write(p, s)
+
+    log("downloads", "download rows, buttons, settings group, Library folder, "
+                     "download manager sheet and Android Auto folder removed")
+
+
+def strip_launch_deferrals(root):
+    """Defer the remaining launch work: account, playlists, artist signatures, InnerTubeX warm-up.
+
+    * `MainViewModel.init` called `loadAccount()` and `loadPlaylists()` beside
+      Home and the library — two more Innertube requests at cold start. They now
+      load on first use: `onAccountShown()` when Settings, Account & scrobbling
+      or the account switcher opens, and `loadPlaylists()` where the playlist
+      picker or the Library tab already asks for them.
+    * `LayaApplication.onCreate` launched `ArtistSignatureRepository.refreshServer()`
+      and `Innertube.ensureSessionScope()` on Dispatchers.IO. The signature
+      health check now runs once, from `ensureServer()`, when an artist header
+      or the signature editor is first used. The session scope is already
+      settled by every request path that needs it (`ensureSessionScope()` is
+      called before each one), so the launch call was redundant.
+    * `InnerTubeXResolver.init` scheduled its `warm(WARM_DELAY_MS)` — a visitor
+      data fetch and player-config prep two seconds after init, which is the
+      unnamed `pool-3-thread-1` worker that had no BitChord equivalent (BitChord
+      does not use InnerTubeX). The extractor already sets the visitor data and
+      locale before each extraction and fetches the player config on demand;
+      `warm(0)` still runs on session change and on a failed extraction retry.
+    """
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        if (_signedIn.value) {\n"
+        "            loadLibrary()\n"
+        "            loadAccount()\n"
+        "            loadPlaylists()\n"
+        "        }\n"), (
+        "        if (_signedIn.value) {\n"
+        "            loadLibrary()\n"
+        "        }\n"),
+        "MainViewModel init account/playlists")
+    s = _swap_text(s, (
+        "    fun loadPlaylists() {\n"
+        "        if (!_signedIn.value || _playlistsLoading.value) return\n"
+        "        val identity = listenerKey()\n"
+        "        _playlistsLoading.value = true\n"
+        "        viewModelScope.launch {\n"
+        "            YtMusicRepository.userPlaylists().onSuccess { if (identity == listenerKey()) _playlists.value = it }\n"
+        "            if (identity == listenerKey()) _playlistsLoading.value = false\n"
+        "        }\n"
+        "    }\n"), (
+        "    fun loadPlaylists() {\n"
+        "        playlistsRequested = true\n"
+        "        if (!_signedIn.value || _playlistsLoading.value) return\n"
+        "        val identity = listenerKey()\n"
+        "        _playlistsLoading.value = true\n"
+        "        viewModelScope.launch {\n"
+        "            YtMusicRepository.userPlaylists().onSuccess { if (identity == listenerKey()) _playlists.value = it }\n"
+        "            if (identity == listenerKey()) _playlistsLoading.value = false\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    private var playlistsRequested = false\n"
+        "\n"
+        "    /** Call when a playlist surface opens; the account's playlists wait for one. */\n"
+        "    fun onPlaylistsShown() {\n"
+        "        if (playlistsRequested) return\n"
+        "        loadPlaylists()\n"
+        "    }\n"),
+        "MainViewModel onPlaylistsShown")
+    s = _swap_text(s, (
+        "    }\n"
+        "\n"
+        "    /**\n"
+        "     * A feed that can be pulled down to refresh."), (
+        "    }\n"
+        "\n"
+        "    private var accountRequested = false\n"
+        "\n"
+        "    /** Call when an account surface opens; the account waits for one. */\n"
+        "    fun onAccountShown() {\n"
+        "        if (accountRequested) return\n"
+        "        accountRequested = true\n"
+        "        loadAccount()\n"
+        "    }\n"
+        "\n"
+        "    /**\n"
+        "     * A feed that can be pulled down to refresh."),
+        "MainViewModel onAccountShown")
+    write(p, s)
+    log("launch", "the account and playlists load on first use, not at launch")
+
+    # the account surface asks for it
+    p = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    val account by viewModel.account.collectAsStateWithLifecycle()\n"), (
+        "    val account by viewModel.account.collectAsStateWithLifecycle()\n"
+        "    // The account is read when a surface that shows it opens, not at launch.\n"
+        "    LaunchedEffect(route, showAccountSelector) {\n"
+        "        if (route == AppRoute.Settings || route == AppRoute.AccountScrobbling || showAccountSelector) {\n"
+        "            viewModel.onAccountShown()\n"
+        "        }\n"
+        "    }\n"),
+        "MainActivity onAccountShown")
+    write(p, s)
+
+    # the two Dispatchers.IO launches at the top of onCreate
+    p = os.path.join(root, "app/src/main/java/com/music/laya/LayaApplication.kt")
+    s = read(p)
+    s = _drop_text(s,
+        "            CoroutineScope(Dispatchers.IO).launch { Innertube.ensureSessionScope() }\n",
+        "LayaApplication ensureSessionScope launch")
+    s = _drop_text(s, (
+        "        // Falls back to the built-in signature server when a saved one is down.\n"
+        "        CoroutineScope(Dispatchers.IO).launch { com.music.laya.data.canvas.ArtistSignatureRepository.refreshServer() }\n"),
+        "LayaApplication refreshServer launch")
+    write(p, s)
+    log("launch", "no ensureSessionScope or artist-signature health check at launch")
+
+    # the signature health check, on first use of a signature surface
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/canvas/ArtistSignatures.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    /** `true` when `GET base/v1/health` answers 2xx. Never throws. */\n"), (
+        "    private var serverChecked = false\n"
+        "\n"
+        "    /** Checks the server once, when a signature surface is first used — not at launch. */\n"
+        "    suspend fun ensureServer() {\n"
+        "        if (!AppSettings.signatureApiEnabled.value || serverChecked) return\n"
+        "        serverChecked = true\n"
+        "        refreshServer()\n"
+        "    }\n"
+        "\n"
+        "    /** `true` when `GET base/v1/health` answers 2xx. Never throws. */\n"),
+        "ArtistSignatureRepository.ensureServer")
+    write(p, s)
+
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/components/ArtistSignatureState.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        if (!ready) return@LaunchedEffect\n"
+        "        val base = ArtistSignatureRepository.effectiveBaseUrl(enabled, baseUrl)\n"), (
+        "        if (!ready) return@LaunchedEffect\n"
+        "        ArtistSignatureRepository.ensureServer()\n"
+        "        val base = ArtistSignatureRepository.effectiveBaseUrl(enabled, baseUrl)\n"),
+        "ArtistSignatureState ensureServer")
+    write(p, s)
+
+    # InnerTubeX: no warm-up at init
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/innertube/InnerTubeXResolver.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        scope.launch {\n"
+        "            cipherService.setPreprocessedPlayerCache(::readPlayer, ::writePlayer)\n"
+        "            warm(WARM_DELAY_MS)\n"
+        "        }\n"), (
+        "        scope.launch {\n"
+        "            cipherService.setPreprocessedPlayerCache(::readPlayer, ::writePlayer)\n"
+        "        }\n"),
+        "InnerTubeXResolver init warm-up")
+    write(p, s)
+    log("launch", "InnerTubeX no longer warms at launch; the extractor warms on demand")
+
+
+def strip_launch_refresh(root):
+    """No automatic catalog refresh at launch for a returning listener.
+
+    A fresh start (nobody signed in, nothing on screen yet) still loads Home —
+    it would otherwise be empty. A returning listener's launch does not fetch
+    the catalog: Home waits for a user action — switching to its tab, a pull to
+    refresh, or the retry/refresh button — and the observer that marks Home
+    stale on a play no longer does so during the launch composition. Spotify's
+    Home rows likewise wait for the pull gesture (or a sign-in during the
+    session) instead of refetching on first composition.
+    """
+    p = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "        startSearchPipeline()\n"
+        "        startSuggestPipeline()\n"
+        "        startTypeaheadMediaPipeline()\n"
+        "        loadHome()\n"), (
+        "        startSearchPipeline()\n"
+        "        startSuggestPipeline()\n"
+        "        startTypeaheadMediaPipeline()\n"
+        "        // A fresh start loads Home straight away — there is nothing on screen yet.\n"
+        "        // A returning listener's catalog waits for a user action (a tab switch, a\n"
+        "        // pull to refresh, the refresh button): no fetch at launch.\n"
+        "        if (_signedIn.value) {\n"
+        "            homeDeferredForProfile = true\n"
+        "        } else {\n"
+        "            loadHome()\n"
+        "        }\n"),
+        "MainViewModel launch Home load")
+    s = _swap_text(s, (
+        "            PlaybackTracker.registeredPlays.drop(1).collect { homeStale = true }\n"),
+        "            PlaybackTracker.registeredPlays.drop(1).collect { if (homeShownOnce) homeStale = true }\n",
+        "MainViewModel PlaybackTracker observer")
+    s = _swap_text(s, (
+        "    /** Call when the home tab becomes visible. */\n"
+        "    fun onHomeShown() {\n"
+        "        if (!homeStale) return\n"
+        "        homeStale = false\n"
+        "        // A first load already in flight will pick the new play up by itself.\n"
+        "        if (_home.value is UiState.Success) refresh(Feed.HOME)\n"
+        "    }\n"), (
+        "    /** Whether a returning listener's Home waits for a user action to load. */\n"
+        "    private var homeDeferredForProfile = false\n"
+        "\n"
+        "    /** Whether the launch's first Home composition has been seen. */\n"
+        "    private var homeShownOnce = false\n"
+        "\n"
+        "    /** Call when the home tab becomes visible. */\n"
+        "    fun onHomeShown() {\n"
+        "        val launchComposition = !homeShownOnce\n"
+        "        homeShownOnce = true\n"
+        "        if (launchComposition) {\n"
+        "            // Opening the app is not a refresh gesture: a returning listener's\n"
+        "            // catalog was left for a tab switch, a pull or the refresh button.\n"
+        "            if (homeDeferredForProfile) {\n"
+        "                homeStale = false\n"
+        "                return\n"
+        "            }\n"
+        "        } else if (homeDeferredForProfile) {\n"
+        "            // The tab was switched back to: a user action, so load what the\n"
+        "            // launch skipped.\n"
+        "            homeDeferredForProfile = false\n"
+        "            if (_home.value !is UiState.Success) {\n"
+        "                homeStale = false\n"
+        "                loadHome()\n"
+        "                return\n"
+        "            }\n"
+        "        }\n"
+        "        if (!homeStale) return\n"
+        "        homeStale = false\n"
+        "        // A first load already in flight will pick the new play up by itself.\n"
+        "        if (_home.value is UiState.Success) refresh(Feed.HOME)\n"
+        "    }\n"),
+        "MainViewModel onHomeShown gate")
+    write(p, s)
+
+    p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/HomeScreen.kt")
+    s = read(p)
+    s = _swap_text(s,
+        "    if (customizable) LaunchedEffect(spotifyConnected) { SpotifyHomeFeed.refresh(spotifyConnected) }\n",
+        "    // A returning Spotify session does not refetch its rows at launch; the pull\n"
+        "    // gesture below, or signing in during the session, does.\n"
+        "    var spotifyFeedSeen by remember { mutableStateOf(false) }\n"
+        "    if (customizable) LaunchedEffect(spotifyConnected) {\n"
+        "        if (spotifyFeedSeen || !spotifyConnected) SpotifyHomeFeed.refresh(spotifyConnected)\n"
+        "        spotifyFeedSeen = true\n"
+        "    }\n",
+        "HomeScreen Spotify Home refresh")
+    write(p, s)
+    log("refresh", "a returning listener's Home and Spotify rows wait for a user action at launch")
+
+
+def strip_cache_floor(root):
+    """The audio cache limit can go down to 256 MB; the default stays 512 MB.
+
+    The floor was the default itself, so 512 MB was the smallest limit the
+    setting allowed. `MIN_CACHE_LIMIT_BYTES` (256 MB) becomes the floor in
+    `clampCacheLimit` and in the settings slider, and the evictor already
+    follows the setting: `AudioCache.init` seeds `DynamicLruCacheEvictor.maxBytes`
+    from `audioCacheLimitBytes` and its collector applies a new limit at once
+    (`applyNow`), so a lowered limit really evicts the cache down to it.
+    """
+    p = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/AppSettings.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "    const val DEFAULT_CACHE_LIMIT_BYTES = 512L * 1024 * 1024\n"
+        "    const val MAX_CACHE_LIMIT_BYTES = 10L * 1024 * 1024 * 1024\n"), (
+        "    /** The lowest limit the setting offers; the default stays 512 MB. */\n"
+        "    const val MIN_CACHE_LIMIT_BYTES = 256L * 1024 * 1024\n"
+        "    const val DEFAULT_CACHE_LIMIT_BYTES = 512L * 1024 * 1024\n"
+        "    const val MAX_CACHE_LIMIT_BYTES = 10L * 1024 * 1024 * 1024\n"),
+        "AppSettings MIN_CACHE_LIMIT_BYTES")
+    s = _swap_text(s, (
+        "    /**\n"
+        "     * Clamped to [DEFAULT_CACHE_LIMIT_BYTES]..[MAX_CACHE_LIMIT_BYTES] — the floor is the default, not zero.\n"
+        "     * Anything past [MAX_CACHE_LIMIT_BYTES] is [UNLIMITED_CACHE_LIMIT_BYTES].\n"
+        "     */\n"), (
+        "    /**\n"
+        "     * Clamped to [MIN_CACHE_LIMIT_BYTES]..[MAX_CACHE_LIMIT_BYTES] — the floor is 256 MB, not zero.\n"
+        "     * Anything past [MAX_CACHE_LIMIT_BYTES] is [UNLIMITED_CACHE_LIMIT_BYTES].\n"
+        "     */\n"),
+        "AppSettings cache limit KDoc")
+    s = _swap_text(s, (
+        "    private fun clampCacheLimit(value: Long): Long =\n"
+        "        if (value > MAX_CACHE_LIMIT_BYTES) UNLIMITED_CACHE_LIMIT_BYTES\n"
+        "        else value.coerceAtLeast(DEFAULT_CACHE_LIMIT_BYTES)\n"), (
+        "    private fun clampCacheLimit(value: Long): Long =\n"
+        "        if (value > MAX_CACHE_LIMIT_BYTES) UNLIMITED_CACHE_LIMIT_BYTES\n"
+        "        else value.coerceAtLeast(MIN_CACHE_LIMIT_BYTES)\n"),
+        "AppSettings clampCacheLimit")
+    write(p, s)
+
+    p = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "                    valueRange = (AppSettings.DEFAULT_CACHE_LIMIT_BYTES / (1024 * 1024)).toFloat()..\n"
+        "                        CACHE_UNLIMITED_STOP_MB.toFloat(),\n"), (
+        "                    valueRange = (AppSettings.MIN_CACHE_LIMIT_BYTES / (1024 * 1024)).toFloat()..\n"
+        "                        CACHE_UNLIMITED_STOP_MB.toFloat(),\n"),
+        "SettingsSheet cache limit slider floor")
+    write(p, s)
+    log("cache", "the audio cache limit goes down to 256 MB (default 512 MB), evicted at once when lowered")
+
+
+
 def strip_cast_and_wear(root):
     """Remove Google Play Services: the Cast sender and the watch app bridge.
 
@@ -3215,13 +3837,6 @@ def verify(root):
         check("the Explore tab asks for its own first load",
               "if (currentFeed == MainViewModel.Feed.EXPLORE) viewModel.onExploreShown()"
               in read(ma))
-    if os.path.exists(la_app):
-        t = read(la_app)
-        check("the download record is decoded off the main thread",
-              "\n        Downloads.init(this)\n" not in t
-              and 'thread(name = "startup-records")' in t
-              and "downloadsInit.join()" in t)
-
     itx = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/innertube/"
                              "InnerTubeXResolver.kt")
     if os.path.exists(itx):
@@ -3288,14 +3903,14 @@ def verify(root):
     # the last Laya-only launch inits: the YouTube originals memory and the models wipe
     if os.path.exists(la_app):
         t = read(la_app)
-        rec = t.split('thread(name = "startup-records")')[1].split("downloadsInit.join()")[0] \
+        rec = t.split('thread(name = "startup-records")')[1].split("recordsInit.join()")[0] \
             if 'thread(name = "startup-records")' in t else ""
-        ini = t.split('thread(name = "startup-init")')[1].split("val downloadsInit")[0] \
+        ini = t.split('thread(name = "startup-init")')[1].split("val recordsInit")[0] \
             if 'thread(name = "startup-init")' in t else ""
         check("the remembered YouTube uploads open off the main thread",
               "\n        com.music.laya.playback.YouTubeOriginals.init(this)\n" not in t
               and "YouTubeOriginals.init(this)" in rec
-              and "downloadsInit.join()" in t)
+              and "recordsInit.join()" in t)
         check("the models folder is wiped off the main thread",
               "\n        java.io.File(filesDir, \"models\").deleteRecursively()\n" not in t
               and 'java.io.File(filesDir, "models").deleteRecursively()' in ini)
@@ -3317,6 +3932,173 @@ def verify(root):
         check("the artist facts are read off the main thread",
               "private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)" in t
               and "scope.launch {\n            load()\n            worker()\n        }" in t)
+
+    # ── downloads: the feature is gone, not just inert at launch ─────────
+    dl = os.path.join(root, "app/src/main/java/com/music/laya/download/Downloads.kt")
+    if os.path.exists(dl):
+        t = read(dl)
+        check("no Downloads.init and no download JSON blobs",
+              "fun init(" not in t
+              and "downloaded_tracks" not in t
+              and "downloaded_tracks_metadata" not in t
+              and "downloaded_collections" not in t
+              and "::prefs" not in t)
+        check("Downloads.enqueue is a no-op",
+              "fun enqueue(context: Context, song: Song, from: String? = null) {  }" in t
+              and "startForegroundService" not in t
+              and "DownloadSession.queued" not in t)
+        check("the download record is never populated at launch",
+              "_saved.value =" not in t and "_savedMetadata.value =" not in t)
+    if os.path.exists(la_app):
+        t = read(la_app)
+        check("no Downloads.init at launch",
+              "Downloads.init(" not in t
+              and "com.music.laya.download.Downloads" not in t)
+    man = os.path.join(root, "app/src/main/AndroidManifest.xml")
+    if os.path.exists(man):
+        t = read(man)
+        check("the manifest has no download service",
+              ".download.DownloadService" not in t and "dataSync" not in t)
+    check("the download service and manager sheet are deleted",
+          not os.path.exists(os.path.join(root, "app/src/main/java/com/music/laya/download/DownloadService.kt"))
+          and not os.path.exists(os.path.join(root, "app/src/main/java/com/music/laya/ui/components/DownloadManagerSheet.kt")))
+    sas = os.path.join(root, "app/src/main/java/com/music/laya/ui/components/SongActionsSheet.kt")
+    if os.path.exists(sas):
+        t = read(sas)
+        check("no download row in the song menu",
+              "DownloadRow(" not in t and "fun DownloadRow(" not in t)
+    bas = os.path.join(root, "app/src/main/java/com/music/laya/ui/components/BrowseActionsSheet.kt")
+    if os.path.exists(bas):
+        t = read(bas)
+        check("no download rows in a release menu",
+              "onDownloadAll?.let" not in t and "onDeleteDownload != null" not in t)
+    ds = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/DetailScreen.kt")
+    if os.path.exists(ds):
+        t = read(ds)
+        check("no download button on a release header",
+              "onDownloadAll?.let" not in t and "onDownloadAll = folder" not in t)
+    ss = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/SettingsSheet.kt")
+    if os.path.exists(ss):
+        t = read(ss)
+        check("no download settings rows",
+              "host.hasDownloads" not in t and "pickingDownloadQuality" not in t)
+    lp = os.path.join(root, "app/src/main/java/com/music/laya/ui/screens/LibraryPhoneParts.kt")
+    if os.path.exists(lp):
+        t = read(lp)
+        check("no Downloads folder or downloaded shelf on the Library page",
+              '"local:downloads"' not in t
+              and "fun libraryDeviceItems(downloadedReleases: List<SavedCollection>): List<ShelfItem> { return emptyList() }" in t)
+    lf = os.path.join(root, "app/src/main/java/com/music/laya/ui/screens/LocalFolder.kt")
+    if os.path.exists(lf):
+        t = read(lf)
+        check("no download buttons in a device folder",
+              "RowDownloadButton" not in t and "folder.onDownload?.let" not in t)
+    cm = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/components/Common.kt")
+    if os.path.exists(cm):
+        t = read(cm)
+        check("the downloaded badge draws nothing",
+              "fun DownloadedBadge(videoId: String, tint: Color, modifier: Modifier = Modifier) {  }" in t)
+    host = os.path.join(root, "app/src/main/java/com/music/laya/ui/AndroidAppUiHost.kt")
+    if os.path.exists(host):
+        t = read(host)
+        check("no downloaded ids are answered",
+              "override fun downloadedIds(): Set<String> = emptySet()" in t
+              and "Downloads.saved" not in t)
+    ma = os.path.join(root, "app/src/main/java/com/music/laya/MainActivity.kt")
+    if os.path.exists(ma):
+        t = read(ma)
+        check("no download manager button or sheet",
+              "TopBarDownloadButton" not in t
+              and "DownloadManagerSheet" not in t
+              and "showDownloadManager" not in t
+              and "DownloadSession" not in t)
+    pb = os.path.join(root, "app/src/main/java/com/music/laya/playback/PlaybackService.kt")
+    if os.path.exists(pb):
+        t = read(pb)
+        check("Android Auto offers no Downloads folder",
+              "createFolderItem(MEDIA_DOWNLOADS_ID, getString(R.string.downloads), folderType" not in t)
+
+    # ── the remaining launch deferrals ───────────────────────────────────
+    mvm = os.path.join(root, "app/src/main/java/com/music/laya/ui/MainViewModel.kt")
+    if os.path.exists(mvm):
+        t = read(mvm)
+        check("the account and playlists do not load at launch",
+              "        if (_signedIn.value) {\n            loadLibrary()\n            loadAccount()\n            loadPlaylists()\n        }\n" not in t
+              and "        if (_signedIn.value) {\n            loadLibrary()\n        }\n" in t
+              and "private var accountRequested = false" in t
+              and "fun onAccountShown() {" in t
+              and "private var playlistsRequested = false" in t
+              and "fun onPlaylistsShown() {" in t)
+    if os.path.exists(ma):
+        t = read(ma)
+        check("an account surface asks for the account",
+              "viewModel.onAccountShown()" in t)
+    if os.path.exists(la_app):
+        t = read(la_app)
+        check("no session-scope or signature health check at launch",
+              "ensureSessionScope()" not in t and "refreshServer()" not in t)
+    sig = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/canvas/ArtistSignatures.kt")
+    if os.path.exists(sig):
+        t = read(sig)
+        check("the signature health check runs on first use",
+              "suspend fun ensureServer()" in t
+              and "if (!AppSettings.signatureApiEnabled.value || serverChecked) return" in t)
+    ass = os.path.join(root, "app/src/main/java/com/music/laya/ui/components/ArtistSignatureState.kt")
+    if os.path.exists(ass):
+        check("the artist header asks for the signature server",
+              "ArtistSignatureRepository.ensureServer()" in read(ass))
+    itx = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/innertube/InnerTubeXResolver.kt")
+    if os.path.exists(itx):
+        t = read(itx)
+        check("InnerTubeX does not warm up at launch",
+              "warm(WARM_DELAY_MS)" not in t
+              and "warm(0)" in t
+              and "cipherService.setPreprocessedPlayerCache(::readPlayer, ::writePlayer)" in t)
+
+    # ── no automatic catalog refresh at launch for a returning listener ──
+    if os.path.exists(mvm):
+        t = read(mvm)
+        check("a returning listener's Home waits for a user action",
+              "if (_signedIn.value) {\n            homeDeferredForProfile = true\n        } else {\n            loadHome()\n        }" in t
+              and "private var homeDeferredForProfile = false" in t)
+        check("the launch composition does not refresh Home",
+              "val launchComposition = !homeShownOnce" in t
+              and "if (homeShownOnce) homeStale = true" in t)
+    hs = os.path.join(root, "sharedUi/src/commonMain/kotlin/com/music/laya/ui/screens/HomeScreen.kt")
+    if os.path.exists(hs):
+        t = read(hs)
+        check("Spotify's Home rows wait for a refresh gesture at launch",
+              "if (spotifyFeedSeen || !spotifyConnected) SpotifyHomeFeed.refresh(spotifyConnected)" in t)
+
+    # ── the cache limit floor, and the evictor that enforces it ──────────
+    st = os.path.join(root, "shared/src/commonMain/kotlin/com/music/laya/data/settings/AppSettings.kt")
+    if os.path.exists(st):
+        t = read(st)
+        check("the audio cache limit goes down to 256 MB",
+              "const val MIN_CACHE_LIMIT_BYTES = 256L * 1024 * 1024" in t
+              and "const val DEFAULT_CACHE_LIMIT_BYTES = 512L * 1024 * 1024" in t
+              and "value.coerceAtLeast(MIN_CACHE_LIMIT_BYTES)" in t)
+    if os.path.exists(ss):
+        t = read(ss)
+        check("the cache limit slider starts at 256 MB",
+              "valueRange = (AppSettings.MIN_CACHE_LIMIT_BYTES / (1024 * 1024)).toFloat().." in t)
+    ac = os.path.join(root, "app/src/main/java/com/music/laya/playback/AudioCache.kt")
+    if os.path.exists(ac):
+        t = read(ac)
+        check("the cache evictor follows the limit and applies it at once",
+              "evictor.maxBytes = AppSettings.audioCacheLimitBytes.value" in t
+              and "AppSettings.audioCacheLimitBytes.collect { maxBytes ->" in t
+              and "evictor.maxBytes = maxBytes" in t
+              and "evictor.applyNow(cache)" in t
+              and "SimpleCache(dir, evictor, databaseProvider)" in t)
+    ev = os.path.join(root, "app/src/main/java/com/music/laya/playback/DynamicLruCacheEvictor.kt")
+    if os.path.exists(ev):
+        t = read(ev)
+        check("the evictor evicts down to maxBytes, protected heads included",
+              "while (currentSize + requiredSpace > maxBytes)" in t
+              and "cache.removeSpan(leastRecentlyUsed.first())" in t
+              and "val oldest = protectedHeads.pollFirst() ?: return" in t
+              and "fun applyNow(cache: Cache) = evictCache(cache, 0)" in t)
 
     print()
     for c in ok:
@@ -3349,6 +4131,7 @@ def strip(root):
                neutralise_feature_objects, strip_onnx_runtime, strip_play_lag,
                strip_cold_start_alloc, strip_launch_paging, strip_liked_music_walk,
                strip_launch_lyrics, strip_laya_only_launch,
+               strip_downloads, strip_launch_deferrals, strip_launch_refresh, strip_cache_floor,
                strip_foreign_abis, strip_resources, strip_compose_locales, filter_locales,
                optimise_images, subset_fonts, install_workflow):
         fn(root)
