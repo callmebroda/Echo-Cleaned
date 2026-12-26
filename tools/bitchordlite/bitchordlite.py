@@ -1803,9 +1803,26 @@ def strip_nightly_source(root):
         "        }\n"
         "        var matchOn = target\n"),
         "SourceResolver.matchAndStream keyed addon")
+    # The video id has to reach that lookup. Every target the resolver builds
+    # from a playback URI comes through [targetIn] — the YouTube race, the
+    # second look while a track plays — and a target built there without the id
+    # is one the keyed addon can only answer with null. That is what made the
+    # nightly seed, list and answer health and still never serve a song.
+    s = _swap_text(s, (
+        "        isVideo = uri.getQueryParameter(\"m\") == \"1\",\n"
+        "    )\n"), (
+        "        isVideo = uri.getQueryParameter(\"m\") == \"1\",\n"
+        "        // The YouTube upload this row is, when it is one. A keyed addon — the\n"
+        "        // build-time nightly — is asked by it instead of searching; read from the\n"
+        "        // playback URI because the resolver runs with nothing else in hand, and\n"
+        "        // this is the only target the paths that matter ever build.\n"
+        "        videoId = uri.getQueryParameter(\"v\"),\n"
+        "    )\n"),
+        "SourceResolver.targetIn videoId")
     write(p, s)
     log("nightly", "SourceResolver asks a keyed addon by the target's YouTube video id instead of "
-                   "searching, so the nightly serves the same upload without a match")
+                   "searching, so the nightly serves the same upload without a match — and targetIn "
+                   "carries that id off the playback URI, as Laya's does")
 
     p = os.path.join(root, SRC, "ui/MainViewModel.kt")
     s = read(p)
@@ -1833,6 +1850,402 @@ def strip_nightly_source(root):
         "                )\n"),
         "MainViewModel prefetch target videoId")
     write(p, s)
+
+
+def strip_realtime_upgrade(root):
+    """The source order is a preference, not a gate: sound first, the better copy in place.
+
+    BitChord's [SourceResolver.resolve] walked the sources ranked above the
+    pinned one one after another — `for (source in rankedAbove(...))` — and
+    only then let the pinned source play. With the nightly seeded into that
+    walk, a track queued from a JioSaavn row waited for every addon's search
+    before its first note. Laya does not do that, and this is the port of what
+    it does instead:
+
+      * `SourceResolver.resolve` takes a `late: CompletableDeferred<SourceStream?>?`.
+        The pinned source starts the track at once; when what it handed over is
+        lossy, the sources ranked above it that can serve lossless are searched
+        in the background (`searchLossless`) and the first lossless (or Atmos)
+        answer completes `late`. Nothing is awaited on the path to the first
+        note.
+      * `SourceResolver.bestAcross` takes the same `late`. Sources still
+        running when a below-request answer is taken are no longer cancelled:
+        their searches live under their own SupervisorJob and the first
+        lossless answer among them completes `late` (`firstLossless`). The
+        fallback race in `resolve` hands `late` straight through.
+      * `PlaybackService`'s resolving data source builds that deferred for a
+        source-backed row, passes it to `resolve`, and gives it to
+        `QualityUpgrade.settledForLess(inFlight = late, …)` — the same swap
+        the YouTube path already uses, which re-points the stream mid-track
+        (the `q=hifi` marker and the `forced` map) with no restart.
+
+    Everything the swap itself needs — `lookAgain`, `upgradeFor`, `force`, the
+    audition, the `q=` rendition marker — is BitChord's own and is left alone;
+    what was missing was the producer side of `inFlight` for source rows.
+    """
+    p = os.path.join(root, SRC, "data/sources/SourceResolver.kt")
+    s = read(p)
+
+    s = _swap_text(s, (
+        "import kotlinx.coroutines.CancellationException\n"
+        "import kotlinx.coroutines.Deferred\n"
+        "import kotlinx.coroutines.async\n"
+        "import kotlinx.coroutines.coroutineScope\n"
+        "import kotlinx.coroutines.selects.select\n"
+        "import kotlinx.coroutines.withTimeoutOrNull\n"), (
+        "import kotlinx.coroutines.CancellationException\n"
+        "import kotlinx.coroutines.CompletableDeferred\n"
+        "import kotlinx.coroutines.CoroutineScope\n"
+        "import kotlinx.coroutines.Deferred\n"
+        "import kotlinx.coroutines.Dispatchers\n"
+        "import kotlinx.coroutines.Job\n"
+        "import kotlinx.coroutines.NonCancellable\n"
+        "import kotlinx.coroutines.SupervisorJob\n"
+        "import kotlinx.coroutines.async\n"
+        "import kotlinx.coroutines.cancelAndJoin\n"
+        "import kotlinx.coroutines.coroutineScope\n"
+        "import kotlinx.coroutines.currentCoroutineContext\n"
+        "import kotlinx.coroutines.launch\n"
+        "import kotlinx.coroutines.selects.select\n"
+        "import kotlinx.coroutines.withContext\n"
+        "import kotlinx.coroutines.withTimeoutOrNull\n"),
+        "SourceResolver realtime imports")
+
+    # ── the uri overload carries the deferred through ────────────────────
+    s = _swap_text(s, (
+        "    suspend fun resolve(uri: Uri): SourceStream? {\n"
+        "        val configId = uri.getQueryParameter(\"s\") ?: return null\n"
+        "        val trackId = uri.getQueryParameter(\"t\") ?: return null\n"
+        "        return resolve(\n"
+        "            configId = configId,\n"
+        "            trackId = trackId,\n"
+        "            target = targetIn(uri),\n"
+        "            pickedMix = uri.getQueryParameter(MIX_PARAM),\n"
+        "        )\n"
+        "    }\n"), (
+        "    suspend fun resolve(\n"
+        "        uri: Uri,\n"
+        "        late: CompletableDeferred<SourceStream?>? = null,\n"
+        "    ): SourceStream? {\n"
+        "        val configId = uri.getQueryParameter(\"s\") ?: return null.also { late?.complete(null) }\n"
+        "        val trackId = uri.getQueryParameter(\"t\") ?: return null.also { late?.complete(null) }\n"
+        "        return resolve(\n"
+        "            configId = configId,\n"
+        "            trackId = trackId,\n"
+        "            target = targetIn(uri),\n"
+        "            pickedMix = uri.getQueryParameter(MIX_PARAM),\n"
+        "            late = late,\n"
+        "        )\n"
+        "    }\n"),
+        "SourceResolver.resolve(uri) late")
+
+    # ── resolve: the pinned source starts, the better copy arrives late ──
+    s = _swap_text(s, (
+        "        target: TrackMatcher.Target,\n"
+        "        pickedMix: String? = null,\n"
+        "    ): SourceStream? {\n"
+        "        val request = requestForNow()\n"), (
+        "        target: TrackMatcher.Target,\n"
+        "        pickedMix: String? = null,\n"
+        "        late: CompletableDeferred<SourceStream?>? = null,\n"
+        "    ): SourceStream? {\n"
+        "        val request = requestForNow()\n"),
+        "SourceResolver.resolve late parameter")
+
+    s = _swap_text(s, (
+        "        // The upgrade path: with lossless asked for and the pinned source\n"
+        "        // unable to serve it, anything ranked above it that can is worth\n"
+        "        // asking first. This is the whole reason the list is ordered — it is\n"
+        "        // what makes \"my own FLAC of this, if I have one, else stream it\"\n"
+        "        // expressible.\n"
+        "        // A row picked by hand is not up for substitution — see [MIX_PARAM].\n"
+        "        val picked = pickedMix != null && pinned is AddonSource\n"
+        "        if (!picked && request is StreamRequest.Lossless && pinned?.kind?.canServeLossless != true) {\n"
+        "            for (source in rankedAbove(configId, active)) {\n"
+        "                if (!source.kind.canServeLossless) continue\n"
+        "                val upgraded = matchAndStream(source, target, request) ?: continue\n"
+        "                // Only a genuinely lossless answer is an upgrade. A source that\n"
+        "                // *can* serve lossless but settled for a transcode of this\n"
+        "                // particular track has not beaten the pinned source at anything\n"
+        "                // — and returning its settle-for here jumped ahead of the\n"
+        "                // track's own source, which is the one the user picked and may\n"
+        "                // well hold something better. It falls through to the pinned\n"
+        "                // source instead, and to [bestAcross] below if that fails.\n"
+        "                if (upgraded.format.isLossless != true) continue\n"
+        "                TrackLog.d(TAG, \"lossless upgrade: '${target.title}' served by ${source.displayName}\")\n"
+        "                return upgraded\n"
+        "            }\n"
+        "        }\n"
+        "\n"
+        "        if (pinned != null) {\n"
+        "            attempt(pinned) {\n"
+        "                if (picked) {\n"
+        "                    (pinned as AddonSource).stream(trackId, request, stereoOnly = pickedMix == MIX_STEREO)\n"
+        "                } else {\n"
+        "                    pinned.stream(trackId, request)\n"
+        "                }\n"
+        "            }\n"
+        "                ?.let { return it.copy(sourceConfigId = pinned.configId) }\n"
+        "        }\n"), (
+        "        // The upgrade path: with lossless asked for and the pinned source\n"
+        "        // unable to serve it, anything ranked above it that can is worth\n"
+        "        // asking. This is the whole reason the list is ordered — it is what\n"
+        "        // makes \"my own FLAC of this, if I have one, else stream it\"\n"
+        "        // expressible.\n"
+        "        //\n"
+        "        // Asked in the background rather than ahead of the pinned source,\n"
+        "        // as Laya asks it. Walking them first, one after another, held the\n"
+        "        // first note back for every addon's search; now the pinned source\n"
+        "        // starts the track and the first genuinely lossless answer arrives\n"
+        "        // through [late] to be swapped in under the music — no restart.\n"
+        "        // A source that *can* serve lossless but settled for a transcode has\n"
+        "        // not beaten the pinned source at anything, so only a lossless (or\n"
+        "        // Atmos) answer counts.\n"
+        "        // A row picked by hand is not up for substitution — see [MIX_PARAM].\n"
+        "        val picked = pickedMix != null && pinned is AddonSource\n"
+        "        val upgrades = if (!picked && request is StreamRequest.Lossless && pinned?.kind?.canServeLossless != true) {\n"
+        "            rankedAbove(configId, active).filter { it.kind.canServeLossless }\n"
+        "        } else {\n"
+        "            emptyList()\n"
+        "        }\n"
+        "\n"
+        "        if (pinned != null) {\n"
+        "            val own = attempt(pinned) {\n"
+        "                if (picked) {\n"
+        "                    (pinned as AddonSource).stream(trackId, request, stereoOnly = pickedMix == MIX_STEREO)\n"
+        "                } else {\n"
+        "                    pinned.stream(trackId, request)\n"
+        "                }\n"
+        "            }\n"
+        "            if (own != null) {\n"
+        "                if (late != null) {\n"
+        "                    if (upgrades.isEmpty() || own.format.isLossless == true || own.format.isDolbyAtmos) {\n"
+        "                        late.complete(null)\n"
+        "                    } else {\n"
+        "                        searchLossless(upgrades, target, request, late)\n"
+        "                    }\n"
+        "                }\n"
+        "                return own.copy(sourceConfigId = pinned.configId)\n"
+        "            }\n"
+        "        }\n"),
+        "SourceResolver.resolve realtime upgrade")
+
+    s = _swap_text(s, (
+        "        val (fallbackSource, stream) = bestAcross(fallbacks, target, request) ?: return null\n"
+        "        TrackLog.d(TAG, \"fallback: '${target.title}' served by ${fallbackSource.displayName}\")\n"
+        "        return stream\n"
+        "    }\n"), (
+        "        val (fallbackSource, stream) = bestAcross(fallbacks, target, request, late = late) ?: return null\n"
+        "        TrackLog.d(TAG, \"fallback: '${target.title}' served by ${fallbackSource.displayName}\")\n"
+        "        return stream\n"
+        "    }\n"
+        "\n"
+        "    /**\n"
+        "     * Races [sources] for a lossless copy of [target] in the background and\n"
+        "     * completes [late] with the first one, or null. Cancelling [late] stops it.\n"
+        "     */\n"
+        "    private fun searchLossless(\n"
+        "        sources: List<MusicSource>,\n"
+        "        target: TrackMatcher.Target,\n"
+        "        request: StreamRequest,\n"
+        "        late: CompletableDeferred<SourceStream?>,\n"
+        "    ) {\n"
+        "        val job = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {\n"
+        "            val found = runCatching {\n"
+        "                bestAcross(sources, target, request) { _, stream ->\n"
+        "                    stream.format.isLossless == true || stream.format.isDolbyAtmos\n"
+        "                }\n"
+        "            }.getOrNull()\n"
+        "            found?.let { (source, stream) ->\n"
+        "                TrackLog.d(TAG, \"late lossless: '${target.title}' from ${source.displayName} at ${stream.format.summary}\")\n"
+        "            }\n"
+        "            late.complete(found?.second)\n"
+        "        }\n"
+        "        job.invokeOnCompletion { late.complete(null) }\n"
+        "        late.invokeOnCompletion { job.cancel() }\n"
+        "    }\n"),
+        "SourceResolver.searchLossless")
+
+    # ── bestAcross: the searches outlive the call and feed [late] ────────
+    s = _swap_text(s, (
+        "        timeoutMs: Long? = null,\n"
+        "        accept: (MusicSource, SourceStream) -> Boolean = { _, _ -> true },\n"
+        "    ): Pair<MusicSource, SourceStream>? = coroutineScope {\n"
+        "        val until = timeoutMs?.let { System.nanoTime() + it * 1_000_000 }\n"
+        "        val rank = sources.withIndex().associate { (index, source) -> source to index }\n"
+        "        val running: MutableList<Deferred<Pair<MusicSource, SourceStream?>>> = sources\n"
+        "            .map { source ->\n"
+        "                async {\n"), (
+        "        timeoutMs: Long? = null,\n"
+        "        late: CompletableDeferred<SourceStream?>? = null,\n"
+        "        accept: (MusicSource, SourceStream) -> Boolean = { _, _ -> true },\n"
+        "    ): Pair<MusicSource, SourceStream>? {\n"
+        "        // The searches run under their own job rather than this call's, so the\n"
+        "        // ones still going when a lossy answer is taken can outlive it — see\n"
+        "        // [late]. Every other exit cancels them, as before.\n"
+        "        val searches = SupervisorJob()\n"
+        "        // On IO when a search may be handed off: a caller inside `runBlocking`\n"
+        "        // (the resolving data source) takes its event loop with it when it\n"
+        "        // returns, and anything still running on it would never run again.\n"
+        "        // Otherwise the caller's own dispatcher, as before.\n"
+        "        val context = currentCoroutineContext().minusKey(Job) + searches\n"
+        "        val scope = CoroutineScope(if (late != null) context + Dispatchers.IO else context)\n"
+        "        val until = timeoutMs?.let { System.nanoTime() + it * 1_000_000 }\n"
+        "        val rank = sources.withIndex().associate { (index, source) -> source to index }\n"
+        "        val running: MutableList<Deferred<Pair<MusicSource, SourceStream?>>> = sources\n"
+        "            .map { source ->\n"
+        "                scope.async {\n"),
+        "SourceResolver.bestAcross late parameter")
+
+    s = _swap_text(s, (
+        "        var best: Pair<MusicSource, SourceStream>? = null\n"
+        "        try {\n"
+        "            while (running.isNotEmpty()) {\n"
+        "                val awaiting = suspend {\n"), (
+        "        var best: Pair<MusicSource, SourceStream>? = null\n"
+        "        var handedOff = false\n"
+        "        try {\n"
+        "            while (running.isNotEmpty()) {\n"
+        "                val awaiting = suspend {\n"),
+        "SourceResolver.bestAcross handedOff")
+
+    s = _swap_text(s, (
+        "                if (best != null && !waitForAll) break\n"
+        "            }\n"
+        "        } finally {\n"
+        "            running.forEach { it.cancel() }\n"
+        "        }\n"
+        "        best\n"
+        "    }\n"), (
+        "                if (best != null && !waitForAll) break\n"
+        "            }\n"
+        "            // Sound starts on the settle-for without waiting, but the sources\n"
+        "            // still searching are not thrown away: cancelling them is what left\n"
+        "            // the lossless copy to the much slower second look. They carry on,\n"
+        "            // and the first lossless answer completes [late] for the caller to\n"
+        "            // swap in under the music — no restart.\n"
+        "            if (late != null && best?.second?.belowRequest == true && running.isNotEmpty()) {\n"
+        "                handedOff = true\n"
+        "                late.invokeOnCompletion { searches.cancel() }\n"
+        "                // runCatching: [late] must complete whatever happens, or a caller\n"
+        "                // awaiting it would wait forever.\n"
+        "                scope.launch { late.complete(runCatching { firstLossless(running, accept)?.second }.getOrNull()) }\n"
+        "            }\n"
+        "        } finally {\n"
+        "            if (!handedOff) {\n"
+        "                // Joined, not just cancelled: the searches no longer belong to\n"
+        "                // a `coroutineScope` that would wait for them, and a source\n"
+        "                // still unwinding after this returns is one that can log or\n"
+        "                // write after its answer was thrown away.\n"
+        "                withContext(NonCancellable) { searches.cancelAndJoin() }\n"
+        "                late?.complete(null)\n"
+        "            }\n"
+        "        }\n"
+        "        return best\n"
+        "    }\n"
+        "\n"
+        "    /** The first of [running] to answer lossless (or Atmos), or null once none has. */\n"
+        "    private suspend fun firstLossless(\n"
+        "        running: MutableList<Deferred<Pair<MusicSource, SourceStream?>>>,\n"
+        "        accept: (MusicSource, SourceStream) -> Boolean,\n"
+        "    ): Pair<MusicSource, SourceStream>? {\n"
+        "        while (running.isNotEmpty()) {\n"
+        "            val done = select { running.forEach { candidate -> candidate.onAwait { candidate } } }\n"
+        "            running -= done\n"
+        "            val (source, stream) = done.await()\n"
+        "            if (stream == null || !accept(source, stream)) continue\n"
+        "            if (stream.format.isLossless == true || stream.format.isDolbyAtmos) {\n"
+        "                TrackLog.d(TAG, \"lossless: ${source.displayName} at ${stream.format.summary}\")\n"
+        "                return source to stream\n"
+        "            }\n"
+        "        }\n"
+        "        return null\n"
+        "    }\n"),
+        "SourceResolver.bestAcross late hand-off")
+    write(p, s)
+    log("realtime", "the order is a preference, not a gate: resolve starts the pinned source and "
+                    "hands the lossless search ranked above it to a CompletableDeferred (Laya's "
+                    "late), bestAcross hands its still-running searches to the same deferred, and "
+                    "the first lossless answer is swapped in under the music")
+
+    # ── the playback data source: hand the deferred to the swap ──────────
+    p = os.path.join(root, SRC, "playback/PlaybackService.kt")
+    s = read(p)
+    s = _swap_text(s, (
+        "                val directYouTube =\n"
+        "                    dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == \"1\"\n"
+        "                val stream = runBlocking(about) {\n"
+        "                    withTimeout(RESOLVE_TIMEOUT_MS) {\n"
+        "                        if (directYouTube) {\n"
+        "                            SourceResolver.youtubeFallback(SourceResolver.targetIn(dataSpec.uri))\n"
+        "                        } else {\n"
+        "                            SourceResolver.resolve(dataSpec.uri)\n"
+        "                        }\n"
+        "                    }\n"
+        "                } ?: throw java.io.IOException(\n"
+        "                    if (directYouTube) {\n"
+        "                        \"No YouTube audio fallback matched ${dataSpec.uri.getQueryParameter(\"n\")}\"\n"
+        "                    } else {\n"
+        "                        \"No enabled source could serve ${dataSpec.uri.getQueryParameter(\"n\")}\"\n"
+        "                    },\n"
+        "                )\n"), (
+        "                val directYouTube =\n"
+        "                    dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == \"1\"\n"
+        "                // Lossless sources ranked above this row's own are searched in\n"
+        "                // the background while it starts — see [SourceResolver.resolve].\n"
+        "                // Only once per track: this runs again on every re-open, and a\n"
+        "                // track already waiting on (or done with) its second look has\n"
+        "                // nothing to gain from another search.\n"
+        "                val sourceMediaId = mediaIdIn(dataSpec.uri)\n"
+        "                val late = if (!directYouTube && sourceMediaId != null &&\n"
+        "                    !QualityUpgrade.isPending(sourceMediaId) &&\n"
+        "                    !QualityUpgrade.hasAnsweredFor(sourceMediaId)\n"
+        "                ) {\n"
+        "                    CompletableDeferred<SourceStream?>()\n"
+        "                } else {\n"
+        "                    null\n"
+        "                }\n"
+        "                val resolved = try {\n"
+        "                    runBlocking(about) {\n"
+        "                        withTimeout(RESOLVE_TIMEOUT_MS) {\n"
+        "                            if (directYouTube) {\n"
+        "                                SourceResolver.youtubeFallback(SourceResolver.targetIn(dataSpec.uri))\n"
+        "                            } else {\n"
+        "                                SourceResolver.resolve(dataSpec.uri, late)\n"
+        "                            }\n"
+        "                        }\n"
+        "                    }\n"
+        "                } catch (e: Throwable) {\n"
+        "                    late?.cancel()\n"
+        "                    throw e\n"
+        "                }\n"
+        "                val stream = resolved ?: throw java.io.IOException(\n"
+        "                    if (directYouTube) {\n"
+        "                        \"No YouTube audio fallback matched ${dataSpec.uri.getQueryParameter(\"n\")}\"\n"
+        "                    } else {\n"
+        "                        \"No enabled source could serve ${dataSpec.uri.getQueryParameter(\"n\")}\"\n"
+        "                    },\n"
+        "                )\n"
+        "                // The track started on less than was asked for: the searches\n"
+        "                // still running are handed to [QualityUpgrade], which swaps the\n"
+        "                // better copy in under the music — the same swap the YouTube\n"
+        "                // path below makes, with no restart.\n"
+        "                if (late != null && sourceMediaId != null) {\n"
+        "                    val lossy = stream.takeIf { !it.format.isDolbyAtmos && it.format.isLossless != true }\n"
+        "                    val handed = lossy != null && QualityUpgrade.settledForLess(\n"
+        "                        mediaId = sourceMediaId,\n"
+        "                        target = SourceResolver.targetIn(dataSpec.uri),\n"
+        "                        inFlight = late,\n"
+        "                        playing = lossy.format,\n"
+        "                        servedBy = lossy.sourceConfigId,\n"
+        "                    )\n"
+        "                    if (!handed) late.cancel()\n"
+        "                }\n"),
+        "PlaybackService source late deferred")
+    write(p, s)
+    log("realtime", "PlaybackService's source path builds the deferred for a source-backed row, "
+                    "passes it to resolve, and gives it to QualityUpgrade.settledForLess(inFlight) "
+                    "so the better copy is swapped in mid-track, as Laya's does")
 
 
 def strip_source_order(root):
@@ -2604,6 +3017,38 @@ def verify(root):
         fail("nightly", "SourceResolver does not ask a keyed addon by video id")
     ok("SourceResolver asks the nightly by the target's YouTube video id, not by search")
 
+    # The id has to be on the target the resolver actually builds. Every
+    # playback URI goes through targetIn; a target without the video id is one
+    # the keyed addon can only answer with null, however well it is wired.
+    if 'videoId = uri.getQueryParameter("v"),' not in res:
+        fail("nightly", "SourceResolver.targetIn does not carry the YouTube video id, so a keyed "
+                        "addon is never asked on the path that plays")
+    ok("targetIn carries the video id off the playback URI, as Laya's does")
+
+    # ── the order is a preference, not a gate (Laya's realtime upgrade) ──
+    if "late: CompletableDeferred<SourceStream?>? = null" not in res:
+        fail("realtime", "SourceResolver.resolve takes no late deferred")
+    if "for (source in rankedAbove(configId, active))" in res:
+        fail("realtime", "SourceResolver.resolve still walks the ranked sources before the "
+                         "pinned one plays — that is the gate, not Laya's behaviour")
+    for needle in ("private fun searchLossless(",
+                   "late.invokeOnCompletion { searches.cancel() }",
+                   "firstLossless(running, accept)",
+                   "private suspend fun firstLossless(",
+                   "val searches = SupervisorJob()"):
+        if needle not in res:
+            fail("realtime", f"SourceResolver is missing {needle}")
+    ok("resolve starts the pinned source and hands the lossless search ranked above it to a "
+       "deferred; bestAcross hands its still-running searches to the same one")
+
+    pb = read(os.path.join(root, SRC, "playback/PlaybackService.kt"))
+    for needle in ("SourceResolver.resolve(dataSpec.uri, late)", "inFlight = late,",
+                   "CompletableDeferred<SourceStream?>()"):
+        if needle not in pb:
+            fail("realtime", f"PlaybackService is missing {needle}")
+    ok("PlaybackService hands the deferred to QualityUpgrade.settledForLess(inFlight), so a "
+       "better copy found later is swapped in mid-track with no restart")
+
     # ── the playback order: addons, nightly, JioSaavn, YouTube ──────────
     kind = read(os.path.join(root, SRC, "data/sources/SourceKind.kt"))
 
@@ -2763,6 +3208,7 @@ def strip(root):
     strip_resources(root)
     strip_nightly_source(root)
     strip_source_order(root)
+    strip_realtime_upgrade(root)
     strip_jiosaavn_parity(root)
     strip_launch_prewarm(root)
     strip_launch_home_tail(root)
